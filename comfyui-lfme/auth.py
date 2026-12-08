@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -589,10 +590,71 @@ PUBLIC = {
 }
 
 
+PROMPT_BODY_MAX = int(os.environ.get("LFME_PROMPT_SCAN_MAX_MB", "64")) << 20   # /prompt 본문을 살펴볼 최대 크기
+
+
+def _lfme_node_names() -> frozenset:
+    try:
+        from .nodes import NODE_CLASS_MAPPINGS
+        return frozenset(NODE_CLASS_MAPPINGS)
+    except Exception:
+        return frozenset()
+
+
+def graph_has_lfme(graph) -> bool:
+    """API 형식 그래프({노드id: {class_type, inputs}})에 LFME 노드가 있나. 부분 그래프 정의(definitions.subgraphs)도 본다."""
+    names = _lfme_node_names()
+    stack = [graph]
+    while stack:
+        g = stack.pop()
+        if isinstance(g, dict):
+            ct = g.get("class_type")
+            if isinstance(ct, str) and (ct in names or ct.startswith("LFME")):
+                return True
+            stack.extend(g.values())
+        elif isinstance(g, list):
+            stack.extend(g)
+    return False
+
+
+async def _prompt_gate(req):
+    """C-H1: POST /prompt 본문의 그래프에 LFME 노드가 있으면 peer + 보관함 세션을 요구(X-LFME 는 요구하지 않음 — ComfyUI 프런트는 안 보냄)."""
+    cl = req.content_length
+    if cl is not None and cl > PROMPT_BODY_MAX:
+        return None                                   # 너무 큰 본문은 읽지 않고 ComfyUI 에 맡김(아래 한계 참고)
+    try:
+        raw = await req.read()                        # aiohttp 가 캐시 → 뒤 핸들러도 req.json() 가능
+    except Exception:
+        return None
+    if len(raw) > PROMPT_BODY_MAX:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None                                   # 잘못된 JSON 은 ComfyUI 가 처리
+    if not isinstance(data, dict) or not graph_has_lfme(data.get("prompt")):
+        return None
+    if not peer_ok(req):
+        return _err(403, "forbidden")
+    if not session_ok(req):
+        return web.json_response(
+            {"error": {"type": "lfme_vault_locked",
+                       "message": "LFME 노드가 들어 있는 워크플로예요. 왼쪽 사이드바의 '암호화 보관함'에서 먼저 로그인한 뒤 다시 실행하세요.",
+                       "details": ""},
+             "node_errors": {}},
+            status=401, headers=dict(NO_STORE))
+    return None
+
+
 @web.middleware
 async def middleware(req, handler):
     path = req.path
     # ComfyUI 는 /api 접두를 붙이기도 함
+    p = path[4:] if path.startswith("/api/") else path
+    if req.method == "POST" and p == "/prompt":
+        err = await _prompt_gate(req)
+        if err is not None:
+            return err
     if path.startswith("/api/lfme/"):
         path = path[4:]
     if path.startswith("/lfme/"):

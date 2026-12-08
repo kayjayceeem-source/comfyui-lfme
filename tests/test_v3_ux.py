@@ -97,16 +97,20 @@ def fresh(N, R, tmp_path, monkeypatch):
 
 
 def test_setup_creates_key_password_phrase(N, R, fresh, capfd):
+    code = sys.modules["lfmepkg.firstrun"].ensure_setup_code()
     async def t(c):
         j = await (await c.get("/lfme/auth")).json()
         assert j["setup"] is True and j["key"] is False and j["configured"] is False
-        r = await c.post("/lfme/setup", json={"password": "short"}, headers=H)
+        r = await c.post("/lfme/setup", json={"password": "short", "code": code}, headers=H)
         assert r.status == 400 and not (fresh / "lfme.key").exists()          # 약한 비밀번호면 키도 안 만듦
         r = await c.post("/lfme/setup", json={"password": LFME_TEST_PASSWORD})
         assert r.status == 403                                                # X-LFME 없음
         r = await c.post("/lfme/setup", json={"password": LFME_TEST_PASSWORD}, headers=H)
+        assert r.status == 403 and not (fresh / "lfme.key").exists()          # 설정 코드 없음(V-M1)
+        r = await c.post("/lfme/setup", json={"password": LFME_TEST_PASSWORD, "code": code}, headers=H)
         j = await r.json()
         assert r.status == 200 and j["created_key"] and len(j["phrase"].split()) == 24
+        assert not (fresh / "setup-code").exists()                            # 1회용: 성공하면 삭제
         assert r.headers["Cache-Control"].startswith("no-store") and "lfme_sess=" in r.headers.get("Set-Cookie", "")
         k = fresh / "lfme.key"
         assert stat.S_IMODE(k.stat().st_mode) == 0o600 and stat.S_IMODE(fresh.stat().st_mode) == 0o700
@@ -129,10 +133,11 @@ def test_setup_creates_key_password_phrase(N, R, fresh, capfd):
 def test_setup_restore_from_phrase(N, R, fresh):
     master = bytes(range(1, 33))
     phrase = sys.modules["lfmepkg.bip39"].to_phrase(master)
+    code = sys.modules["lfmepkg.firstrun"].ensure_setup_code()
     async def t(c):
-        r = await c.post("/lfme/setup", json={"password": LFME_TEST_PASSWORD, "phrase": "abandon " * 24}, headers=H)
+        r = await c.post("/lfme/setup", json={"password": LFME_TEST_PASSWORD, "phrase": "abandon " * 24, "code": code}, headers=H)
         assert r.status == 400 and not (fresh / "lfme.key").exists()
-        r = await c.post("/lfme/setup", json={"password": LFME_TEST_PASSWORD, "phrase": phrase}, headers=H)
+        r = await c.post("/lfme/setup", json={"password": LFME_TEST_PASSWORD, "phrase": phrase, "code": code}, headers=H)
         j = await r.json()
         assert r.status == 200 and j["created_key"] and j["phrase"] is None
     run(R, t, login=False)

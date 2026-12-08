@@ -537,18 +537,21 @@ function setupPanel(st, done) {
   const pw1 = el("input", { type: "password", autocomplete: "new-password", placeholder: st.configured ? "보관함 비밀번호(이미 있음)" : "새 보관함 비밀번호(12자 이상)", style: inputStyle });
   const pw2 = el("input", { type: "password", autocomplete: "new-password", placeholder: "한 번 더", style: inputStyle });
   const restore = el("textarea", { rows: "3", autocomplete: "off", spellcheck: "false", placeholder: "(선택) 예전 키의 복구 문구 24단어 — 비우면 새 키를 만듭니다", style: inputStyle });
+  const code = el("input", { type: "text", autocomplete: "off", spellcheck: "false", placeholder: "설정 코드(ComfyUI 콘솔 또는 키 폴더의 setup-code 파일)", style: inputStyle });
   const msg = el("div", { style: { fontSize: "12px", minHeight: "16px", wordBreak: "break-all" } });
   const box = el("div", { style: { padding: "8px", display: "flex", flexDirection: "column", gap: "8px", color: "var(--fg-color)" } });
   const go = async () => {
     const a = pw1.value, b = pw2.value, ph = restore.value.trim();
+    const body = ph && !st.key ? { password: a, phrase: ph } : { password: a };
+    if (st.need_code) body.code = code.value.trim();
     if (!st.configured && a !== b) { msg.textContent = "두 비밀번호가 달라요"; return; }
     msg.textContent = "설정 중…";
     try {
       const r = await api.fetchApi("/lfme/setup", { method: "POST", headers: { ...H, "Content-Type": "application/json" },
-        body: JSON.stringify(ph && !st.key ? { password: a, phrase: ph } : { password: a }) });
+        body: JSON.stringify(body) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { msg.textContent = j.error || ("설정 실패 " + r.status); return; }
-      pw1.value = pw2.value = restore.value = "";
+      pw1.value = pw2.value = restore.value = code.value = "";
       if (j.phrase) box.replaceChildren(phraseCard(j.phrase, j.fingerprint, done));
       else done();
     } catch (e) { msg.textContent = "설정 실패: " + e.message; }
@@ -557,6 +560,7 @@ function setupPanel(st, done) {
     el("div", { style: { fontSize: "12px", opacity: 0.85 } }, st.key
       ? "키는 이미 있어요. 보관함 비밀번호만 정하면 됩니다."
       : "이 컴퓨터에 LFME 키가 아직 없어요. 키를 만들고(또는 복구 문구로 되살리고) 보관함 비밀번호를 정합니다. 키는 ~/.config/comfyui-lfme 에 이 계정만 읽을 수 있게 저장돼요.")];
+  if (st.need_code) kids.push(code);
   kids.push(pw1);
   if (!st.configured) kids.push(pw2);
   if (!st.key) kids.push(restore);

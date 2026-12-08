@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import threading
 
 from aiohttp import web
@@ -16,6 +17,70 @@ from aiohttp import web
 from . import auth, bip39, lfme, vault
 
 _LOCK = threading.Lock()
+
+# ---------- 설정 코드(V-M1·V-M2): 콘솔과 키 폴더의 0600 파일에만 ----------
+CODE_NAME = "setup-code"
+_CODE: dict = {"v": None}
+
+
+def code_path() -> str:
+    return os.path.join(auth.local_dir(), CODE_NAME)
+
+
+def _read_code_file() -> str | None:
+    try:
+        fd = os.open(code_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return None
+        return os.read(fd, 256).decode("ascii", "ignore").strip() or None
+    finally:
+        os.close(fd)
+
+
+def ensure_setup_code() -> str | None:
+    """설정이 필요하면 1회용 설정 코드를 준비한다(이미 있으면 그대로). 콘솔 출력용으로 돌려준다. 설정이 끝났으면 파일을 지운다."""
+    import secrets
+    if not needed():
+        discard_setup_code()
+        return None
+    if _CODE["v"]:
+        return _CODE["v"]
+    old = _read_code_file()
+    if old:
+        _CODE["v"] = old
+        return old
+    code = secrets.token_urlsafe(9)
+    d = auth.local_dir()
+    _private_dir(d)
+    fd = os.open(code_path(), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, (code + "\n").encode())
+    finally:
+        os.close(fd)
+    _CODE["v"] = code
+    return code
+
+
+def check_setup_code(given) -> bool:
+    import hmac
+    want = ensure_setup_code()
+    if not want or not isinstance(given, str):
+        return False
+    return hmac.compare_digest(given.strip().encode(), want.encode())
+
+
+def discard_setup_code() -> None:
+    _CODE["v"] = None
+    try:
+        os.unlink(code_path())
+    except OSError:
+        pass
+
+
 
 
 def state() -> dict:
@@ -87,12 +152,20 @@ def do_setup(password: str, phrase: str | None = None) -> dict:
         return out
 
 
+def credential_key_present() -> bool:
+    d = vault._cred_dir()
+    return bool(d) and vault._has_key_file(d)
+
+
 async def setup_handler(req):
     g = auth.gate_public(req, True)
     if g is not None:
         return g
     if not needed():
         return auth._err(409, "이미 설정돼 있어요")
+    if credential_key_present() and not auth.password_configured():
+        # V-M2: 설치판(systemd credential 키)은 웹 설정 대신 서버의 keytool 로 비밀번호를 정한다
+        return auth._err(409, "설치판 키가 있어요. 서버에서 `lfme_keytool.py set-password` 로 보관함 비밀번호를 정하세요")
     try:
         body = await req.json()
     except Exception:
@@ -101,7 +174,21 @@ async def setup_handler(req):
     phrase = body.get("phrase") if isinstance(body, dict) else None
     if not isinstance(pw, str) or (phrase is not None and not isinstance(phrase, str)):
         return auth._err(400, "password(문자열)가 필요해요")
-    if auth.password_configured() and not auth.session_ok(req):
+    if not auth.session_ok(req) and not auth.password_configured():
+        # V-M1·V-M2: 세션 없는 설정은 콘솔/키 폴더의 1회용 설정 코드가 필요(loopback·허용 망만으로는 주인 증명이 아님)
+        ok, wait = auth.login_allowed(req)
+        if not ok:
+            return auth._err(429, "잠시 뒤에 다시 시도하세요", retry_after=round(wait, 1))
+        try:
+            good = await asyncio.to_thread(check_setup_code, body.get("code"))
+        except (RuntimeError, OSError):
+            good = False
+        if not good:
+            auth.record_failure(req)
+            return auth._err(403, "설정 코드가 필요해요. ComfyUI 콘솔이나 키 폴더의 setup-code 파일(0600)에 있는 코드를 넣으세요",
+                             need_code=True)
+        auth.record_success(req)
+    elif auth.password_configured() and not auth.session_ok(req):
         # 비밀번호는 이미 있고 키만 없음: 그 비밀번호를 아는 사람만 키를 만들 수 있게(로그인과 같은 시도 제한)
         ok, wait = auth.login_allowed(req)
         if not ok:
@@ -120,6 +207,7 @@ async def setup_handler(req):
         return auth._err(500, "키·비밀번호를 저장하지 못했어요(폴더 권한 확인)")
     finally:
         pw = phrase = None
+    discard_setup_code()                               # 1회용: 성공하면 코드 삭제
     tok = auth.new_session(auth._ip_key(req))          # 설정한 사람은 바로 열린 상태
     resp = web.json_response({"ok": True, **out, "ttl": auth.session_ttl()}, headers=dict(auth.NO_STORE))
     resp.headers["Set-Cookie"] = auth.cookie_header(tok, req)
@@ -132,5 +220,10 @@ async def status_handler(req):
     if g is not None:
         return g
     s = state()
+    setup = not (s["key"] and s["password"])
+    cred_only = credential_key_present() and not s["password"]
+    if cred_only:
+        setup = False                                   # V-M2: 설치판은 웹 설정 화면 대신 keytool
     return web.json_response({"locked": not auth.session_ok(req), "configured": s["password"], "key": s["key"],
-                              "setup": not (s["key"] and s["password"])}, headers=dict(auth.NO_STORE))
+                              "setup": setup, "need_code": setup and not s["password"],
+                              **({"setup_blocked": "credential"} if cred_only else {})}, headers=dict(auth.NO_STORE))

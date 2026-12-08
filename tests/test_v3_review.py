@@ -1,0 +1,82 @@
+"""해커-도로 rv5 발견(V-M1·V-M2·V-L1~L4·V-I1~I4) 수정 확인. 키·비밀번호·문구는 시험마다 임시로 만든다."""
+from __future__ import annotations
+import os
+import stat
+import subprocess
+import sys
+
+import pytest
+from test_v2_routes import H, run
+
+aiohttp = pytest.importorskip("aiohttp")
+PW = "review-strong-pass-77"
+
+
+@pytest.fixture()
+def fresh(N, R, tmp_path, monkeypatch):
+    monkeypatch.setenv("LFME_KEY_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path / "nocred"))
+    monkeypatch.delenv("LFME_PASSWORD_FILE", raising=False)
+    monkeypatch.setattr(R.auth, "SCRYPT_N", 2 ** 14)
+    monkeypatch.setattr(R.auth, "INSTALLED_PW", str(tmp_path / "no-installed-pw"))
+    F = sys.modules["lfmepkg.firstrun"]
+    F._CODE["v"] = None
+    R.auth._FAILS.clear(); R.auth._BACKOFF_UNTIL.clear()
+    return tmp_path / "cfg"
+
+
+def _F():
+    return sys.modules["lfmepkg.firstrun"]
+
+
+def _strong():
+    while True:
+        k = os.urandom(32)
+        if len(set(k)) >= 12:
+            return k
+
+
+def test_vm1_setup_code_console_file_single_use(N, R, fresh, capsys):
+    F = _F()
+    R.announce_setup_code()
+    err = capsys.readouterr().err
+    code = F.ensure_setup_code()
+    assert code and code in err and (fresh / "setup-code").exists()
+    assert stat.S_IMODE((fresh / "setup-code").stat().st_mode) == 0o600
+    async def t(c):
+        r = await c.post("/lfme/setup", json={"password": PW}, headers=H)
+        assert r.status == 403 and not (fresh / "lfme.key").exists()            # 코드 없음
+        r = await c.post("/lfme/setup", json={"password": PW, "code": code + "x"}, headers=H)
+        assert r.status == 403 and not (fresh / "lfme.key").exists()            # 틀린 코드
+        r = await c.post("/lfme/setup", json={"password": PW, "code": code}, headers=H)
+        assert r.status == 200
+        assert not (fresh / "setup-code").exists()                               # 1회용
+    run(R, t, login=False)
+
+
+def test_vm2_cred_key_without_password_is_409_local_needs_code(N, R, fresh, tmp_path, monkeypatch):
+    F = _F()
+    cred = tmp_path / "cred"; cred.mkdir()
+    (cred / "lfme.key").write_text(_strong().hex() + "\n")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred))
+    async def t(c):
+        j = await (await c.get("/lfme/auth")).json()
+        assert j["setup"] is False and j["setup_blocked"] == "credential"
+        r = await c.post("/lfme/setup", json={"password": PW}, headers=H)
+        assert r.status == 409 and "set-password" in (await r.json())["error"]
+    run(R, t, login=False)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path / "nocred"))
+    fresh.mkdir(mode=0o700)
+    (fresh / "lfme.key").write_text(_strong().hex() + "\n")
+    os.chmod(fresh / "lfme.key", 0o600)
+    code = F.ensure_setup_code()
+    async def t2(c):
+        j = await (await c.get("/lfme/auth")).json()
+        assert j["setup"] is True and j["need_code"] is True
+        r = await c.post("/lfme/setup", json={"password": PW}, headers=H)
+        assert r.status == 403                                                   # 로컬 키만 있고 비밀번호 없음 → 코드 필요
+        r = await c.post("/lfme/setup", json={"password": PW, "code": code}, headers=H)
+        assert r.status == 200 and (await r.json())["created_key"] is False
+    run(R, t2, login=False)
+
+

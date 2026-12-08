@@ -623,6 +623,24 @@ def _routes_enabled() -> bool:
 
 
 REGISTERED = False
+
+
+def announce_setup_code() -> None:
+    """시작 때 설정이 안 끝났으면 1회용 설정 코드를 콘솔에 한 번 찍고 키 폴더의 setup-code(0600)에 둔다(V-M1).
+    복구 문구·키는 찍지 않는다."""
+    import sys
+    try:
+        if firstrun.credential_key_present() and not auth.password_configured():
+            print("[LFME] 설치판 키가 있는데 보관함 비밀번호가 없어요. 서버에서 `lfme_keytool.py set-password` 로 정하세요.",
+                  file=sys.stderr, flush=True)
+            return
+        code = firstrun.ensure_setup_code()
+        if code:
+            print(f"[LFME] 처음 설정 코드: {code}\n"
+                  f"[LFME] 보관함 탭의 '처음 설정'에 이 코드를 넣으세요(파일: {firstrun.code_path()}, 0600). 설정이 끝나면 지워집니다.",
+                  file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"[LFME] 설정 코드를 준비하지 못했어요: {e}", file=sys.stderr, flush=True)
 try:
     if _routes_enabled():
         from server import PromptServer
@@ -631,5 +649,6 @@ try:
         if app is not None and auth.middleware not in getattr(app, "middlewares", []):
             app.middlewares.append(auth.middleware)
         REGISTERED = True
+        announce_setup_code()
 except Exception:          # ComfyUI 밖(테스트·CLI)에서는 route 없음
     pass

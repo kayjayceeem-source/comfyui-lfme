@@ -90,7 +90,7 @@ def test_prompt_duplicate_prompt_key_with_lfme_in_raw_is_rejected(N, R):
             # \\u 이스케이프된 LFME + 중복 키
             esc = (b'{"prompt": {"1": {"class_type": "\\u004cFMELoadEncryptedPhoto", "inputs": {}}}, "prompt": {}}')
             out["escaped"] = (await c.post("/prompt", data=esc, headers=h)).status
-            # 중복 키지만 LFME 가 전혀 없으면 그대로 통과
+            # D-M2: 중복 키는 LFME 가 없어도 바로 400
             ok = b'{"prompt": {"1": {"class_type": "PreviewImage"}}, "prompt": {"2": {"class_type": "PreviewImage"}}}'
             out["dup core"] = (await c.post("/prompt", data=ok, headers=h)).status
             # 다른 인코딩(utf-16) + 중복 키
@@ -100,11 +100,11 @@ def test_prompt_duplicate_prompt_key_with_lfme_in_raw_is_rejected(N, R):
             out["core"] = (await c.post("/prompt", json=CORE)).status
         return out
     o = asyncio.run(main())
-    assert o["dup"] == 401, o
-    assert o["dup node"] == 401, o
-    assert o["escaped"] == 401, o
-    assert o["utf16"] == 401, o
-    assert o["dup core"] == 200, o
+    assert o["dup"] == 400, o
+    assert o["dup node"] == 400, o
+    assert o["escaped"] == 400, o
+    assert o["utf16"] == 400, o
+    assert o["dup core"] == 400, o
     assert o["core"] == 200, o
 
 

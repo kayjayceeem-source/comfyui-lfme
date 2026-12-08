@@ -658,28 +658,6 @@ def _dup_hook_factory(flag: dict):
     return hook
 
 
-def _raw_mentions_lfme(raw: bytes, charset: str | None) -> bool:
-    """원문 바이트(와 ComfyUI 가 쓰는 charset 으로 푼 글)에 LFME 노드 이름이나 'LFME' 가 보이나. JSON 의 uXXXX 이스케이프·UTF-16 도 본다."""
-    names = set(_lfme_node_names()) | {"LFME"}
-    blobs = [raw]
-    for enc in {charset or "utf-8", "utf-8", "utf-16-le", "utf-16-be"}:
-        try:
-            blobs.append(raw.decode(enc, "ignore").encode("utf-8", "ignore"))
-        except (LookupError, UnicodeError):
-            pass
-    for b in blobs:
-        # \uXXXX 이스케이프를 글자로 되돌린 형태도 검사
-        try:
-            un = re.sub(rb"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)).encode("utf-8", "ignore"), b)
-        except Exception:
-            un = b
-        for cand in (b, un):
-            for n in names:
-                if n.encode() in cand:
-                    return True
-    return False
-
-
 def _locked_response():
     return web.json_response(
         {"error": {"type": "lfme_vault_locked",
@@ -689,10 +667,18 @@ def _locked_response():
         status=401, headers=dict(NO_STORE))
 
 
+def _bad_body(why: str):
+    return web.json_response(
+        {"error": {"type": "lfme_bad_prompt_body",
+                   "message": f"/prompt 본문을 읽을 수 없어요({why}). ComfyUI 도 이런 본문은 실행하지 못해요.", "details": ""},
+         "node_errors": {}},
+        status=400, headers=dict(NO_STORE))
+
+
 async def _prompt_gate(req):
     """C-H1: POST /prompt 본문의 그래프에 LFME 노드가 있으면 peer + 보관함 세션을 요구(X-LFME 는 요구하지 않음 — ComfyUI 프런트는 안 보냄).
-    상한(LFME_PROMPT_SCAN_MAX_MB)을 넘는 본문은 413(닫힌 실패). 우리 해석과 ComfyUI 해석이 다를 수 있는 본문(중복 키·다른 인코딩)은
-    원문 어디에든 LFME 이름이 보이면 LFME 그래프로 본다."""
+    상한(LFME_PROMPT_SCAN_MAX_MB)을 넘는 본문은 413(닫힌 실패). D-M2: 우리가 확실히 해석할 수 없는 본문
+    (JSON 해석 실패·중복 키·비UTF-8 charset)은 원문을 다시 훑지 않고 바로 400."""
     limit = int(os.environ.get("LFME_PROMPT_SCAN_MAX_MB", "64")) << 20
     try:
         raw = await _read_capped(req, limit)
@@ -705,22 +691,16 @@ async def _prompt_gate(req):
         charset = req.charset
     except Exception:
         pass
-    suspicious = bool(charset and charset.lower().replace("_", "-") not in ("utf-8", "utf8"))
+    if charset and charset.lower().replace("_", "-") not in ("utf-8", "utf8"):
+        return _bad_body("UTF-8 이 아닌 문자 인코딩")
     flag: dict = {}
-    data = None
     try:
-        text = raw.decode(charset or "utf-8")          # aiohttp Request.json() 과 같은 방식(charset 또는 utf-8)
-        data = json.loads(text, object_pairs_hook=_dup_hook_factory(flag))
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_dup_hook_factory(flag))
     except Exception:
-        suspicious = True                              # 해석 불가 → ComfyUI 도 실패하겠지만 원문 검사로 닫힌 실패
+        return _bad_body("JSON 해석 실패")
     if flag.get("dup"):
-        suspicious = True                              # 중복 키: 파서마다 먼저/나중 값이 다를 수 있음
-    has = isinstance(data, dict) and graph_has_lfme(data.get("prompt"))
-    if not has and suspicious:
-        has = _raw_mentions_lfme(raw, charset)
-    if not has and isinstance(data, dict) and "prompt" not in data:
-        has = _raw_mentions_lfme(raw, charset)         # prompt 키가 없으면(다른 형식) 원문으로 확인
-    if not has:
+        return _bad_body("중복 키")
+    if not (isinstance(data, dict) and graph_has_lfme(data.get("prompt"))):
         return None
     if not peer_ok(req):
         return _err(403, "forbidden")

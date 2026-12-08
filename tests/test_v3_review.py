@@ -38,8 +38,16 @@ def _strong():
 
 def test_vm1_setup_code_console_file_single_use(N, R, fresh, capsys):
     F = _F()
-    R.announce_setup_code()
-    err = capsys.readouterr().err
+    import io, sys
+    real = io.StringIO()
+    saved = sys.__stderr__
+    sys.__stderr__ = real                       # W-M1: 코드는 진짜 콘솔(sys.__stderr__)로만 나간다
+    try:
+        R.announce_setup_code()
+    finally:
+        sys.__stderr__ = saved
+    err = real.getvalue()
+    assert not capsys.readouterr().err
     code = F.ensure_setup_code()
     assert code and code in err and (fresh / "setup-code").exists()
     assert stat.S_IMODE((fresh / "setup-code").stat().st_mode) == 0o600

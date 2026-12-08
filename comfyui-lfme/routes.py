@@ -657,7 +657,11 @@ def announce_setup_code() -> None:
                   f"[LFME] 보관함 탭의 '처음 설정'에 이 코드를 넣으세요(파일: {firstrun.code_path()}, 0600). 설정이 끝나면 지워집니다.",
                   file=sys.__stderr__, flush=True)
     except Exception as e:
-        print(f"[LFME] 설정 코드를 준비하지 못했어요: {e}", file=sys.__stderr__, flush=True)
+        hint = ""
+        if isinstance(e, FileExistsError):     # W-L1: 옛 setup-code 가 넓은 권한·남의 소유·심볼릭 링크라 못 믿음 → 지우고 다시 시작
+            hint = (f"\n[LFME] 옛 설정 코드 파일({firstrun.code_path()})을 믿을 수 없어요(권한이 넓거나 다른 사용자 소유·심볼릭 링크)."
+                    " 이 파일을 지우고 ComfyUI 를 다시 시작하면 새 설정 코드가 만들어져요.")
+        print(f"[LFME] 설정 코드를 준비하지 못했어요: {e}{hint}", file=sys.__stderr__, flush=True)
 try:
     if _routes_enabled():
         from server import PromptServer

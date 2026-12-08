@@ -1020,9 +1020,11 @@ def _check_prefix(p):
     if not isinstance(p, str):
         raise ValueError("filename_prefix 는 문자열이어야 해요")
     q = unicodedata.normalize("NFC", p).strip()
-    q = media._INVISIBLE_RE.sub("_", q)          # X-I2: 눈에 안 보이는 글자(ZWSP·ZWJ·BOM·줄/문단 구분자)는 파일 이름처럼 '_' 로
     if (not q or len(q.encode()) > 180 or q.startswith(".") or ".." in q or "/" in q or "\\" in q
             or media._CTRL_RE.search(q)):
+        raise ValueError("filename_prefix 에 경로 구분자(/ \\), 제어문자, 앞의 점, '..' 는 쓸 수 없어요(200바이트 안)")
+    q = media._INVISIBLE_RE.sub("_", q)          # X-I2: 눈에 안 보이는 글자(ZWSP·ZWJ·BOM·줄/문단 구분자)는 파일 이름처럼 '_' 로(거부 검사는 그 전에)
+    if q.startswith("."):
         raise ValueError("filename_prefix 에 경로 구분자(/ \\), 제어문자, 앞의 점, '..' 는 쓸 수 없어요(200바이트 안)")
     return q
 

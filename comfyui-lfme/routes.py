@@ -294,7 +294,10 @@ async def _upload_body(req, mode, key, name_mode):
     done, errors, duplicates = [], [], []
     count = 0
     while True:
-        part = await reader.next()
+        try:
+            part = await reader.next()
+        except Exception:                       # W-I7: 멀티파트 헤더 파싱 실패(예: filename 에 NUL) → 500 대신 400
+            return _err(400, "multipart 헤더를 읽을 수 없어요(파일 이름에 쓸 수 없는 글자)")
         if part is None:
             break
         if part.name != "file" or not part.filename:

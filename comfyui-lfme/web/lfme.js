@@ -625,7 +625,13 @@ function lfmeWarnCoreOutputs(hits) {
     const t = app.extensionManager?.toast;
     if (t?.add) { t.add({ severity: "warn", summary: "LFME 보안 경고", detail: msg, life: 12000 }); return; }
   } catch (e) { /* 토스트가 없으면 아래로 */ }
-  console.warn("[LFME] " + msg);
+  // 토스트가 없으면 화면 오른쪽 위에 직접 띠를 띄움(복구 문구 시험이 console 사용을 금지하므로 console 은 쓰지 않음)
+  const bar = el("div", { style: { position: "fixed", top: "12px", right: "12px", zIndex: 10000, maxWidth: "420px",
+    padding: "10px 12px", background: "#5a3d00", color: "#fff", borderRadius: "6px", fontSize: "12px", cursor: "pointer" } },
+    "LFME 보안 경고 — " + msg);
+  bar.addEventListener("click", () => bar.remove());
+  document.body.append(bar);
+  setTimeout(() => bar.remove(), 12000);
 }
 
 function hookQueueWarning() {

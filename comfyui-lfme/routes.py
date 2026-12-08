@@ -631,23 +631,24 @@ REGISTERED = False
 
 def announce_setup_code() -> None:
     """시작 때 설정이 안 끝났으면 1회용 설정 코드를 콘솔에 한 번 찍고 키 폴더의 setup-code(0600)에 둔다(V-M1).
-    복구 문구·키는 찍지 않는다."""
+    복구 문구·키는 찍지 않는다. W-M1: 출력은 sys.__stderr__(진짜 콘솔·journald)로만 — ComfyUI 코어 LogInterceptor 가 가로채는
+    sys.stderr 로 찍으면 GET /internal/logs/raw 로 로그인 없이 코드가 보인다."""
     import sys
     try:
         if firstrun.credential_key_present() and not auth.password_configured():
             print("[LFME] 설치판 키가 있는데 보관함 비밀번호가 없어요. 서버에서 `lfme_keytool.py set-password` 로 정하세요.",
-                  file=sys.stderr, flush=True)
+                  file=sys.__stderr__, flush=True)
             return
         w = vault.key_source_warning()
         if w:
-            print(f"[LFME] 경고: {w}", file=sys.stderr, flush=True)
+            print(f"[LFME] 경고: {w}", file=sys.__stderr__, flush=True)
         code = firstrun.ensure_setup_code()
         if code:
             print(f"[LFME] 처음 설정 코드: {code}\n"
                   f"[LFME] 보관함 탭의 '처음 설정'에 이 코드를 넣으세요(파일: {firstrun.code_path()}, 0600). 설정이 끝나면 지워집니다.",
-                  file=sys.stderr, flush=True)
+                  file=sys.__stderr__, flush=True)
     except Exception as e:
-        print(f"[LFME] 설정 코드를 준비하지 못했어요: {e}", file=sys.stderr, flush=True)
+        print(f"[LFME] 설정 코드를 준비하지 못했어요: {e}", file=sys.__stderr__, flush=True)
 try:
     if _routes_enabled():
         from server import PromptServer

@@ -98,7 +98,9 @@ def _private_dir(d: str) -> None:
     if os.path.islink(d) or st.st_uid != os.getuid():
         raise RuntimeError("키 폴더가 심볼릭 링크이거나 내 소유가 아니에요")
     if st.st_mode & 0o077:
-        os.chmod(d, 0o700)
+        # V-L3: 이미 있던 넓은 폴더를 조용히 고치지 않는다(그 사이 다른 계정이 키를 읽었을 수 있음)
+        raise RuntimeError(f"키 폴더 {d} 가 다른 사용자에게 열려 있어요(권한 {oct(st.st_mode & 0o777)}). "
+                           "안의 키가 노출됐을 수 있어요. 폴더를 다른 곳으로 옮기고 복구 문구로 새 폴더(0700)에 키를 되살리거나 새 키를 만드세요")
 
 
 def write_local_key(master: bytes) -> str:

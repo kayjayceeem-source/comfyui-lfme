@@ -107,3 +107,13 @@ def test_vl2_password_save_failure_rolls_back_new_key(N, R, fresh, monkeypatch):
     assert (fresh / "setup-code").exists()                                       # 실패했으니 코드는 그대로(다시 시도 가능)
 
 
+def test_vl3_wide_key_dir_refused_not_chmod(N, R, fresh):
+    fresh.mkdir()
+    os.chmod(fresh, 0o755)
+    async def t(c):
+        r = await c.post("/lfme/setup", json={"password": PW, "code": "x"}, headers=H)
+        assert r.status in (403, 500)
+    run(R, t, login=False)
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o755 and not (fresh / "lfme.key").exists()
+
+

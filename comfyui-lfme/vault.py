@@ -360,15 +360,19 @@ def delete_enc_file(kind: str, rel) -> None:
         os.close(dfd)
 
 
-def _list_name(r: str, n: str, base: str) -> str:
+def _twin_names(names) -> set:
+    """폴더 안 이름들 중 NFC 가 같은 다른 이름이 따로 있는 것(NFC/NFD 쌍둥이)의 집합. 폴더마다 한 번만 계산한다(X-L2)."""
+    count: dict = {}
+    for x in names:
+        k = unicodedata.normalize("NFC", x)
+        count[k] = count.get(k, 0) + 1
+    return {x for x in names if count[unicodedata.normalize("NFC", x)] > 1}
+
+
+def _list_name(r: str, n: str, base: str, twins: set) -> str:
     """목록에 보일 이름: 보통 NFC. 같은 폴더에 NFC 가 같은 다른 파일(NFC/NFD 쌍둥이)이 따로 있으면 디스크의 실제 이름 그대로(W-I1)."""
     rel = os.path.relpath(os.path.join(r, n), base)
-    want = unicodedata.normalize("NFC", n)
-    try:
-        twins = [x for x in os.listdir(r) if unicodedata.normalize("NFC", x) == want]
-    except OSError:
-        twins = [n]
-    if len(twins) > 1:
+    if n in twins:
         return rel
     return unicodedata.normalize("NFC", rel)
 
@@ -382,6 +386,7 @@ def list_enc(kind: str, prefix: str = "") -> list[dict]:
         return out
     for r, dirs, files in os.walk(top):
         dirs[:] = sorted(x for x in dirs if not x.startswith(".") and not os.path.islink(os.path.join(r, x)))
+        twins = _twin_names(files)                  # os.walk 가 읽은 폴더 목록을 재사용(파일마다 다시 읽지 않음)
         for n in sorted(files):
             if n.startswith("."):
                 continue
@@ -392,7 +397,7 @@ def list_enc(kind: str, prefix: str = "") -> list[dict]:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            out.append({"type": kind, "file": _list_name(r, n, base), "size": st.st_size,
+            out.append({"type": kind, "file": _list_name(r, n, base, twins), "size": st.st_size,
                         "mtime": int(st.st_mtime), "kind": kind_of_name(n)})
     return out
 

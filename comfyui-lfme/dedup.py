@@ -14,6 +14,7 @@ import os
 import stat
 import tempfile
 import threading
+import unicodedata
 
 from . import auth, lfme, vault
 
@@ -152,6 +153,7 @@ def record(kind: str, rel: str, h: str, size: int) -> None:
 def forget(kind: str, rel: str) -> None:
     with _LOCK:
         entries = _load()
+        rel = unicodedata.normalize("NFC", rel)          # W-I4: NFD 이름으로 지워도 NFC 색인 항목을 찾음
         if entries.pop(_id(kind, rel), None) is not None:
             _save(entries)
 

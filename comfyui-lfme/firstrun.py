@@ -145,10 +145,18 @@ def do_setup(password: str, phrase: str | None = None) -> dict:
                 out["phrase"] = bip39.to_phrase(master)     # 새 키일 때만 한 번 돌려줌
             master = None
         if not s["password"]:
-            pp = auth.password_path()
-            if os.path.dirname(pp) == auth.local_dir():
-                _private_dir(auth.local_dir())
-            auth.write_password_file(pp, password)
+            try:
+                pp = auth.password_path()
+                if os.path.dirname(pp) == auth.local_dir():
+                    _private_dir(auth.local_dir())
+                auth.write_password_file(pp, password)
+            except BaseException:
+                if out["created_key"]:          # V-L2: 방금 우리가 만든 키만 되돌림(문구를 못 보여 준 키가 남지 않게)
+                    try:
+                        os.unlink(os.path.join(auth.local_dir(), "lfme.key"))
+                    except OSError:
+                        pass
+                raise
         return out
 
 

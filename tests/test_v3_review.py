@@ -94,3 +94,16 @@ def test_vl1_unreadable_password_is_configured(N, R, fresh, tmp_path, monkeypatc
     assert R.auth.password_configured() is True
 
 
+def test_vl2_password_save_failure_rolls_back_new_key(N, R, fresh, monkeypatch):
+    code = _F().ensure_setup_code()
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(R.auth, "write_password_file", boom)
+    async def t(c):
+        r = await c.post("/lfme/setup", json={"password": PW, "code": code}, headers=H)
+        assert r.status == 500
+    run(R, t, login=False)
+    assert not (fresh / "lfme.key").exists()
+    assert (fresh / "setup-code").exists()                                       # 실패했으니 코드는 그대로(다시 시도 가능)
+
+

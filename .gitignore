@@ -5,3 +5,4 @@ notes/
 *.zip
 __pycache__/
 *.pyc
+release/

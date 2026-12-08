@@ -4,6 +4,24 @@ ComfyUI 에서 사진·영상을 **암호문(.lfme)으로만 디스크에 두고
 LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediacrypt.py` 와 비트 단위로 같다(`lfme.py`).
 목표: ComfyUI 서버가 털려도 디스크의 미디어는 암호문이라, 꺼내려면 키(systemd credential)까지 따로 뚫어야 한다.
 
+## 설치·업데이트 (install.sh 없이)
+1. **설치**: `custom_nodes` 에서 `git clone https://github.com/kayjayceeem-source/comfyui-lfme` 한 뒤 저장소 안 `comfyui-lfme/` 를 `custom_nodes/comfyui-lfme` 로 두거나, 업데이트 zip 을 `custom_nodes` 에서 `unzip` → ComfyUI 재시작.
+2. **처음 실행**: 왼쪽 **'암호화 보관함'** 탭을 열면 '처음 설정' 화면이 나온다. 보관함 비밀번호(12자 이상)를 두 번 넣고 '설정하기'.
+   - 키가 없으면 새 32바이트 키를 만들어 `~/.config/comfyui-lfme/lfme.key`(폴더 0700, 파일 0600, `LFME_KEY_DIR` 로 바꿀 수 있음)에 저장하고, **복구 문구 24단어를 이 화면에 한 번만** 보여 준다. 적은 뒤 무작위 2단어를 확인하면 화면·변수에서 지운다. 서버 로그·파일·콘솔에는 남기지 않는다.
+   - 예전 키가 있으면 '복구 문구' 칸에 24단어를 넣어 같은 키로 되살린다(그때는 문구를 다시 보여 주지 않음).
+   - 설정이 끝나면 그 브라우저는 바로 열린 상태가 된다. 이미 키·비밀번호가 다 있으면 설정은 거부된다(409). 비밀번호는 있고 키만 없으면 그 비밀번호를 알아야 키를 만들 수 있다.
+   - 설정 요청도 다른 보관함 라우트와 같은 입구 검사(loopback 또는 `LFME_ALLOW_CIDRS`, `LFME_ALLOW_HOSTS`, 같은 출처, `X-LFME` 헤더)를 거친다.
+3. **업데이트**: `python3 build_update_zip.py` 가 `release/comfyui-lfme-update-<날짜>-<커밋>.zip` 을 만든다(안에 `comfyui-lfme/` 하나만 — 시험·venv·로그·fixtures·notes·캐시·키 없음). 받는 쪽은 `custom_nodes` 에서 `unzip -o <zip>` → `sudo systemctl restart comfyui`.
+   예전 `install-ws.sh` 설치판처럼 `custom_nodes/comfyui-lfme` 가 `/opt/comfyui-lfme` 링크면 `sudo unzip -o <zip> -d /opt`.
+4. **선택(강화)**: `install-ws.sh --isolate`(전용 사용자)·`--no-swap`(스왑 금지)·systemd-creds 로 암호화한 키는 이제 선택 사항이다(아래 '설치 (워크스테이션)'). systemd credential 키가 있으면 그것이 로컬 키보다 우선한다 — 기존 설치판은 업데이트 뒤에도 그대로 동작하고 첫 실행 화면이 나오지 않는다.
+   - 로컬 키 파일은 같은 계정이면 읽을 수 있고 디스크에 평문 16진수로 있다(systemd-creds 는 TPM/호스트 키로 암호화). 디스크 도난까지 막으려면 전체 디스크 암호화나 install-ws.sh 의 credential 방식을 쓴다.
+
+### 목록 갱신(폴링 없음)
+- 업로드·저장(Save 노드)·삭제 때 서버가 ComfyUI 웹소켓으로 `lfme.changed`(종류만, 파일 이름 없음)를 보낸다. 열린 Load 노드와 보관함 탭이 그때 한 번 목록을 다시 부른다(여러 번 와도 150ms 안이면 한 번).
+- 보관함을 열거나 잠그면 같은 탭의 Load 노드가 바로 갱신된다(새로고침·R 불필요). 다른 탭에는 BroadcastChannel 로 알린다.
+- **R**(노드 정의 새로고침)을 누르면 Load 노드의 파일 목록·갤러리 썸네일도 다시 그린다.
+- 쉬는 동안에는 타이머·폴링·서버 스레드가 없다.
+
 ## 노드 (카테고리 LFME)
 | 노드 | 입력 | 출력 |
 |---|---|---|
@@ -99,7 +117,7 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 
 ## 왼쪽 사이드바 '암호화 보관함'
 - `input/encrypted/image`, `input/encrypted/video`, (예전 평평한 파일), `output/encrypted` 목록과 썸네일(서버 메모리에서 만든 jpeg, no-store).
-- 암호화 업로드(여러 파일, 같은 라우트), 여러 개 골라 **zip 받기**(복호화 스트림), **목록 내보내기**(manifest — 비상 복호화 CLI 가 읽음), **삭제**(확인 창, `.lfme` 만).
+- 암호화 업로드(여러 파일, 같은 라우트), 여러 개 골라 **zip 받기**(복호화 스트림 — 서버가 1회용 표를 주고 브라우저 다운로드가 바로 받아 디스크에 씀. 탭 메모리에 zip 을 통째로 들지 않음), **목록 내보내기**(manifest — 비상 복호화 CLI 가 읽음), **삭제**(확인 창, `.lfme` 만).
 - 노드 미리보기: Load 노드는 고른 파일을 메모리에서 풀어 보여주고, Save 노드는 결과 미리보기와 "⬇ 평문으로 받기" 링크를 보여준다. 미리보기는 실행이 끝난 뒤 브라우저가 따로 부르므로 실행 시간에 들어가지 않는다.
 
 ## 라우트 (PromptServer, `/lfme/*` 와 `/api/lfme/*`)
@@ -108,7 +126,10 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 | GET `/lfme/list` | 암호문 목록 |
 | GET `/lfme/view?type=&file=[&thumb=1][&dl=1]` | 복호화 스트림(Range 지원) / 썸네일 / 다운로드. 첫 묶음 검증 뒤에 응답 시작 |
 | POST `/lfme/upload?mode=stage\|store` | 여러 파일. stage = 메모리 보관(업로드 노드), store = 바로 암호화 저장(보관함) |
-| POST `/lfme/zip` `{"files":[{type,file}]}` | 여러 파일 복호화 zip 스트림 |
+| POST `/lfme/zip` `{"files":[{type,file}][,"ticket":true]}` | 여러 파일 복호화 zip 스트림. `ticket:true` 면 검사만 하고 `{"url":"/lfme/zip?ticket=…"}`(60초, 1회, 같은 세션) |
+| GET `/lfme/zip?ticket=` | 위 표로 zip 스트림(브라우저 다운로드용). 받는 쪽이 끊으면 서버 작업도 바로 멈춤 |
+| GET `/lfme/auth` | 잠김 여부, 첫 실행 설정 필요 여부(키·비밀번호 있음/없음) |
+| POST `/lfme/setup` `{"password"[,"phrase"]}` | 첫 실행 설정(위 '설치·업데이트'). 새 키면 응답에 복구 문구 한 번 |
 | POST `/lfme/delete` `{"files":[…]}` | `.lfme` 삭제 |
 
 - 모두 `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`. `encrypted/` 밖은 거부.
@@ -132,6 +153,8 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 | LFME_V1_MAX_MB | 16 | 예전 v1 파일(통째 검증) |
 | LFME_FFMPEG / LFME_FFPROBE | PATH | ffmpeg 위치 |
 | LFME_PATH_MODE / LFME_PATH_TTL_S | memfd / 3600 | path 출력 방식(memfd\|shm) / 최대 수명 |
+| LFME_KEY_DIR | `~/.config/comfyui-lfme` | 첫 실행 설정이 키(`lfme.key`)·비밀번호 해시(`route-password`)를 두는 폴더. 내 소유·0700 일 때만 키 폴더로 인정 |
+| LFME_PASSWORD_FILE | 설치판 `/var/lib/comfyui-lfme/route-password`(있으면), 없으면 `LFME_KEY_DIR/route-password` | 보관함 비밀번호 해시 |
 
 ## 평문 규칙
 - 복호화 평문은 프로세스 메모리(BytesIO 또는 memfd)에만 둔다. ffmpeg 에는 `/proc/self/fd/N` 으로 넘긴다. 다운로드는 라우트가 스트리밍한다. input/·temp/·output/·/tmp 에 평문을 쓰지 않는다.
@@ -150,7 +173,7 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 ## 키
 - 워크스테이션 전용 32바이트 마스터 키(LF 키 아님). `/etc/credstore.encrypted/comfyui-lfme.key` 에 systemd-creds 로 암호화(root 전용, TPM2 또는 host 키).
 - drop-in `/etc/systemd/system/comfyui.service.d/lfme-key.conf`: `ImportCredential=comfyui-lfme.key:lfme.key`(systemd ≥ 254: 키를 못 풀어도 ComfyUI 는 뜨고 LFME 노드만 오류) + LimitCORE=0·NoNewPrivileges 등 하드닝.
-- 노드는 `$CREDENTIALS_DIRECTORY/lfme.key` 만 읽는다(약한 키·형식 오류 거부). **웹 UI·노드 입력은 키·문구를 보여주지도 받지도 않는다.** 로그에 남기지 않는다.
+- 노드는 `$CREDENTIALS_DIRECTORY/lfme.key`(설치판), 없으면 첫 실행 설정이 만든 `LFME_KEY_DIR/lfme.key` 만 읽는다(약한 키·형식 오류 거부, 키 폴더가 남에게 열려 있으면 무시). **웹 UI 는 첫 실행 설정 때만 새 키의 복구 문구를 한 번 보여 주거나 복구 문구를 받는다. 노드 입력은 키·문구를 받지 않는다.** 로그에 남기지 않는다.
 - key_id: `lfme-<id>.key` credential 을 더 넣으면 드롭다운에 `<id>` 가 생긴다.
 - 형식: 파일 키 = HKDF-SHA256(마스터, salt="log-freely", info="log-freely-media-v1:<owner>:<asset>"), 조각 키 = HKDF(파일 키, 헤더 salt, "lfme2-chunk").
 
@@ -184,7 +207,7 @@ sudo systemd-run --pipe --wait -p ImportCredential=comfyui-lfme.key:lfme.key -p 
 - input/·output/ 아래 사진·영상(확장자+매직 둘 다 맞는 것)만. `encrypted/`, 숨김 파일, 심볼릭 링크는 건너뜀. 하위 폴더 구조는 유지(`input/pose/a.png` → `input/encrypted/image/pose/a.png.lfme`).
 - 원본은 sha256 이 같고 그사이 바뀌지 않았을 때만 지운다. 삭제는 unlink 라 디스크에서 바로 덮이지는 않는다(SSD 특성 — 아래 한계).
 
-## 설치 (워크스테이션)
+## 설치 (워크스테이션, 선택: 강화)
 ```
 ./install-ws.sh --isolate          # 권장: 전용 사용자 comfyui, ComfyUI 코드는 root 소유 읽기 전용
 ./install-ws.sh --shared-user      # 지금 사용자 그대로

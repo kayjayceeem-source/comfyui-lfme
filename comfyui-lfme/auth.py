@@ -658,6 +658,67 @@ def graph_has_lfme(graph) -> bool:
     return False
 
 
+class _ReplayPayload:
+    """D-I3: 이미 읽은 본문을 다시 내주는 스트림(aiohttp 내부 캐시 속성이 없을 때 처리기가 같은 바이트를 보게)."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+        self._pos = 0
+
+    async def readany(self):
+        chunk, self._pos = self._data[self._pos:], len(self._data)
+        return chunk
+
+    async def read(self, n: int = -1):
+        if n is None or n < 0:
+            return await self.readany()
+        chunk = self._data[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def at_eof(self) -> bool:
+        return self._pos >= len(self._data)
+
+    def exception(self):
+        return None
+
+    def set_read_chunk_size(self, n: int) -> None:
+        pass
+
+
+def _cached_body(req):
+    try:
+        return req._read_bytes
+    except AttributeError:
+        return None
+
+
+def _store_body(req, data: bytes) -> None:
+    """읽은 본문을 aiohttp 캐시에 넣는다. 캐시 속성(비공개 _read_bytes)이 없으면 페이로드를 재생 스트림으로 바꾼다."""
+    try:
+        req._read_bytes = data
+        return
+    except AttributeError:
+        pass
+    try:
+        req._payload = _ReplayPayload(data)
+    except AttributeError:
+        raise RuntimeError("본문 캐시를 둘 곳이 없어요")
+
+
+def _aiohttp_body_cache_ok() -> bool:
+    """시작 자가 점검: aiohttp Request 가 본문 캐시(_read_bytes)나 페이로드(_payload)를 갖고 있나."""
+    try:
+        return hasattr(web.BaseRequest, "_read_bytes") or hasattr(web.BaseRequest, "_payload")
+    except Exception:
+        return False
+
+
+_BODY_CACHE_OK = _aiohttp_body_cache_ok()
+if not _BODY_CACHE_OK:
+    print("[LFME] aiohttp Request 에 본문 캐시가 보이지 않아요 — /prompt 게이트는 닫힌 쪽(400)으로 동작해요", file=sys.stderr)
+
+
 class _TooLarge(Exception):
     pass
 
@@ -668,10 +729,11 @@ async def _read_capped(req, limit: int) -> bytes:
     cl = req.content_length
     if cl is not None and cl > limit:
         raise _TooLarge
-    if req._read_bytes is not None:
-        if len(req._read_bytes) > limit:
+    cached = _cached_body(req)
+    if cached is not None:
+        if len(cached) > limit:
             raise _TooLarge
-        return req._read_bytes
+        return cached
     body = bytearray()
     while True:
         chunk = await req.content.readany()
@@ -680,8 +742,9 @@ async def _read_capped(req, limit: int) -> bytes:
             raise _TooLarge
         if not chunk:
             break
-    req._read_bytes = bytes(body)
-    return req._read_bytes
+    data = bytes(body)
+    _store_body(req, data)
+    return data
 
 
 def _dup_hook_factory(flag: dict):
@@ -717,12 +780,14 @@ async def _prompt_gate(req):
     상한(LFME_PROMPT_SCAN_MAX_MB)을 넘는 본문은 413(닫힌 실패). D-M2: 우리가 확실히 해석할 수 없는 본문
     (JSON 해석 실패·중복 키·비UTF-8 charset)은 원문을 다시 훑지 않고 바로 400."""
     limit = prompt_scan_limit()
+    if not _BODY_CACHE_OK:
+        return _bad_body("본문 캐시 자가 점검 실패")
     try:
         raw = await _read_capped(req, limit)
     except _TooLarge:
         return _err(413, f"/prompt 본문이 상한({limit >> 20} MiB)을 넘어요")
     except Exception:
-        return None
+        return _bad_body("본문 읽기 실패")          # D-I3: 닫힌 실패
     charset = None
     try:
         charset = req.charset

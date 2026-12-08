@@ -1,5 +1,7 @@
 """C-H1: POST /prompt(/api/prompt) 그래프에 LFME 노드가 있으면 보관함 세션 필요. 코어만 쓴 그래프는 그대로."""
 from __future__ import annotations
+import json
+import sys
 import pytest
 from test_v2_routes import H
 
@@ -170,3 +172,36 @@ def test_host_ip_literal_allowed_only_for_loopback_tailscale_or_allowed_cidrs(N,
     assert not o["100.101.102.103:8188"] and not o["[fd7a:115c:a1e0::1]:8188"] and not o["127.0.0.1:8188"], o
     assert o["192.168.0.10:8188"] and o["10.0.0.5"] and o["8.8.8.8"] and o["evil.example"], o
     assert not o["cidr 192.168.0.10:8188"] and o["cidr 10.0.0.5"], o
+
+
+def test_prompt_gate_fails_closed_and_replays_body_without_private_cache(N, R, monkeypatch):
+    A = sys.modules[R.__package__ + ".auth"]
+    # D-I3: 읽기 예외는 400(닫힌 실패). aiohttp 비공개 캐시(_read_bytes)가 없어도 재생 스트림으로 처리기가 같은 바이트를 봄.
+    import asyncio
+
+    async def prompt(req):
+        d = await req.json()
+        return web.json_response({"n": len(d["prompt"]), "raw": (await req.read()).decode()})
+
+    async def main():
+        out = {}
+        app = R.make_app()
+        app.router.add_post("/prompt", prompt)
+        async with TestClient(TestServer(app)) as c:
+            async def boom(req, limit):
+                raise AttributeError("_read_bytes")
+            with monkeypatch.context() as m:
+                m.setattr(A, "_read_capped", boom)
+                out["boom"] = (await c.post("/prompt", json=LF)).status
+            orig = A._store_body
+
+            def no_cache(req, data):        # _read_bytes 가 사라진 aiohttp 흉내
+                req._payload = A._ReplayPayload(data)
+            with monkeypatch.context() as m:
+                m.setattr(A, "_store_body", no_cache)
+                r = await c.post("/prompt", json=CORE)
+                out["replay"] = (r.status, (await r.json()))
+        return out
+    o = asyncio.run(main())
+    assert o["boom"] == 400, o
+    assert o["replay"][0] == 200 and o["replay"][1]["n"] == 1 and json.loads(o["replay"][1]["raw"]) == CORE, o

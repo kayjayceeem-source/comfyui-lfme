@@ -706,6 +706,9 @@ async def _prompt_gate(req):
         return _err(403, "forbidden")
     if not session_ok(req):
         return _locked_response()
+    # D-M3: 세션이 있어도 같은 tailnet 의 다른 웹 서비스(same-site)에서 온 요청이면 거부 — Origin 이 Host 와 같아야 함(X-LFME 는 요구하지 않음)
+    if not origin_ok(req, False):
+        return _err(403, "forbidden")
     return None
 
 

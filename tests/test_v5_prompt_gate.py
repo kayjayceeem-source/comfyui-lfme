@@ -128,3 +128,24 @@ def test_prompt_body_over_limit_is_413_before_reading(N, R, monkeypatch):
         return out
     o = asyncio.run(main())
     assert o == {"cl": 413, "chunked": 413, "small": 200, "api": 413}, o
+
+
+def test_prompt_lfme_graph_with_session_needs_same_origin(N, R):
+    # D-M3: 로그인 중이어도 같은 tailnet 의 다른 서비스(same-site, Origin ≠ Host)에서 온 LFME 그래프 실행은 403
+    import asyncio
+    from test_v2_routes import _login
+
+    async def main():
+        out = {}
+        async with TestClient(TestServer(_app(R))) as c:
+            await _login(c)
+            host = {"Host": "accel-agi.tailx.ts.net:8188", "Content-Type": "text/plain"}
+            out["other"] = (await c.post("/prompt", json=LF, headers={**host, "Origin": "https://other.tailx.ts.net", "Sec-Fetch-Site": "same-site"})).status
+            out["same"] = (await c.post("/prompt", json=LF, headers={**host, "Origin": "http://accel-agi.tailx.ts.net:8188"})).status
+            out["none"] = (await c.post("/prompt", json=LF, headers=host)).status
+            out["core other"] = (await c.post("/prompt", json=CORE, headers={**host, "Origin": "https://other.tailx.ts.net"})).status
+        return out
+    o = asyncio.run(main())
+    assert o["other"] == 403, o
+    assert o["same"] == 200 and o["none"] == 200, o
+    assert o["core other"] == 200, o

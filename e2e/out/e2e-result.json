@@ -1,0 +1,62 @@
+[
+ {
+  "step": "locked before login: /lfme/list 401",
+  "ok": true,
+  "info": "401"
+ },
+ {
+  "step": "wrong password rejected",
+  "ok": true,
+  "info": "401"
+ },
+ {
+  "step": "login",
+  "ok": true,
+  "info": "200"
+ },
+ {
+  "step": "upload e2e-clip.mp4 → encrypted",
+  "ok": true,
+  "info": "200 saved=[]"
+ },
+ {
+  "step": "upload e2e-photo.png → encrypted",
+  "ok": true,
+  "info": "200 saved=[]"
+ },
+ {
+  "step": "input/encrypted has .lfme only",
+  "ok": true,
+  "info": "['input/encrypted/image/e2e-photo.png.lfme', 'input/encrypted/video/e2e-clip.mp4.lfme']"
+ },
+ {
+  "step": "queue prompt",
+  "ok": true,
+  "info": "200 {}"
+ },
+ {
+  "step": "workflow completed",
+  "ok": true,
+  "info": "success 1.0s"
+ },
+ {
+  "step": "previews/saves viewable after login",
+  "ok": true,
+  "info": "7/7"
+ },
+ {
+  "step": "logout",
+  "ok": true,
+  "info": "200"
+ },
+ {
+  "step": "locked after logout",
+  "ok": true,
+  "info": "401"
+ },
+ {
+  "step": "verify-no-plaintext exit 0 (구조+GCM 태그)",
+  "ok": true,
+  "info": "ok\t0\tplain files under /tmp/lfme-e2e-run/input, /tmp/lfme-e2e-run/output, /tmp/lfme-e2e-run/temp\tfiles=8\tgcm=verified(8)"
+ }
+]

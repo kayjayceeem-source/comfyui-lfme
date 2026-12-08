@@ -1,0 +1,8 @@
+input/encrypted/video/e2e-clip.mp4.lfme	134570
+input/encrypted/image/e2e-photo.png.lfme	53710
+output/encrypted/e2e-cut_00001.mp4.lfme	56674
+temp/encrypted/preview_00002.png.lfme	58941
+temp/encrypted/preview_00001.png.lfme	58941
+temp/encrypted/preview_00002.mp4.lfme	56674
+temp/encrypted/preview_00003.png.lfme	39074
+temp/encrypted/preview_00001.mp4.lfme	134761

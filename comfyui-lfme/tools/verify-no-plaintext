@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""temp/·input/·output/ 트리에서 LFME 가 아닌 평문 파일을 찾는다(읽기 전용).
+
+판정(C-M2):
+  - 숨김 폴더·숨김 파일도 전부 본다(건너뛰는 이름 없음). `lfme-manifests/` 는 각 검사 루트의 **최상위** 하나만 특별 취급하고,
+    그 안에는 유효한 manifest JSON(.json, {"lfme_manifest": ...})만 허용한다. 다른 것은 평문으로 보고한다.
+  - 읽을 수 없는 폴더·파일·없는 루트는 조용히 넘기지 않는다: `ERROR` 줄을 쓰고 종료 코드 2(절대 `ok` 를 내지 않음).
+  - 앞 4바이트가 `LFME` 라는 것만으로는 암호문으로 치지 않는다. 머리(형식·키 버전·조각 크기·길이)가 파일 크기와 맞아야 하고,
+    키가 있으면(CREDENTIALS_DIRECTORY 의 lfme.key / comfyui-lfme.key / lfme-*.key 또는 --key-dir) 모든 조각의 GCM 태그까지 검증한다
+    (기본 owner/asset 외 문맥으로 봉인한 파일은 --ctx 로 알려 준다. 모르면 UNVERIFIED 로 보고 = 변조와 구별 못 하므로 보수적).
+    키가 없으면 구조만 확인했다고 마지막 줄에 `gcm=structure-only` 로 밝힌다(--require-gcm 이면 오류).
+출력은 경로·종류만(제어문자는 이스케이프). 파일 내용·키는 출력하지 않는다.
+  PLAIN\t<종류>\t<경로>      평문(image/video/audio/other/symlink/fake-lfme/manifest-dir/lfme-tmp-incomplete)
+  UNVERIFIED\tgcm\t<경로>    LFME 구조는 맞지만 GCM 태그가 안 맞음(변조·다른 키·기본이 아닌 owner/asset → --ctx OWNER:ASSET)
+  ERROR\t<이유>\t<경로>      읽기 실패(검사 불완전)
+종료: 0 = 평문 없음, 1 = 하나 이상 발견(PLAIN/UNVERIFIED), 2 = 읽기 오류·없는 루트·사용법 오류(발견이 없을 때).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _common import media  # noqa: E402
+import lfme  # noqa: E402
+
+HEAD_N = 64
+MANIFEST_DIR = "lfme-manifests"        # 검사 루트의 최상위 이 이름만(안에는 manifest JSON 만)
+MANIFEST_MAX = 8 * 1024 * 1024
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+AUDIO_EXT = {"wav", "mp3", "aac", "flac", "ogg", "m4a", "opus", "wma"}
+IMAGE_BRAND = {b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1", b"avif", b"avis"}
+
+
+def _kind_magic(h: bytes) -> str | None:
+    if not h:
+        return None
+    if h.startswith(b"\x89PNG\r\n\x1a\n") or h.startswith(b"\xff\xd8\xff") or h[:6] in (b"GIF87a", b"GIF89a"):
+        return "image"
+    if h[:4] == b"RIFF" and h[8:12] == b"WEBP":
+        return "image"
+    if h[:2] == b"BM":
+        return "image"
+    if h[4:8] == b"ftyp":
+        return "image" if h[8:12] in IMAGE_BRAND else "video"
+    if h[4:8] in (b"moov", b"mdat", b"wide", b"free"):
+        return "video"
+    if h[:4] == b"\x1a\x45\xdf\xa3":
+        return "video"
+    if h[:4] == b"RIFF" and h[8:12] == b"AVI ":
+        return "video"
+    if h[:4] == b"RIFF" and h[8:12] == b"WAVE":
+        return "audio"
+    if h.startswith(b"ID3") or h.startswith(b"fLaC") or h.startswith(b"OggS"):
+        return "audio"
+    if len(h) >= 2 and h[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xf1"):
+        return "audio"
+    return None
+
+
+def _kind_ext(name: str) -> str | None:
+    e = media.inner_ext(name)
+    if not e:
+        e = os.path.splitext(name)[1].lstrip(".").lower()
+    if e in media.IMAGE_EXT:
+        return "image"
+    if e in media.VIDEO_EXT:
+        return "video"
+    if e in AUDIO_EXT:
+        return "audio"
+    return None
+
+
+def safe(path: str) -> str:
+    """출력용 경로: 서로게이트·제어문자(개행 포함)를 이스케이프해 줄을 위조하지 못하게 한다."""
+    p = os.fsencode(path).decode("utf-8", "backslashreplace")
+    return _CTRL.sub(lambda m: "\\x%02x" % ord(m.group(0)), p)
+
+
+class Scan:
+    def __init__(self, keys, ctxs):
+        self.keys, self.ctxs = keys, ctxs
+        self.plain = 0
+        self.errors = 0
+        self.files = 0
+        self.gcm_ok = 0
+
+    def report(self, tag: str, kind: str, path: str):
+        print(f"{tag}\t{kind}\t{safe(path)}", flush=True)
+        if tag == "ERROR":
+            self.errors += 1
+        else:
+            self.plain += 1
+
+
+def lfme_structure(head: bytes, size: int) -> str | None:
+    """LFME 로 시작하는 파일의 머리·길이가 형식에 맞는지(키 없이). 맞으면 None, 아니면 이유."""
+    fmt = lfme.format_of_bytes(head)
+    if fmt == "v2":
+        try:
+            ver, log2, plain, _salt, _pre = lfme.parse_header(head)
+        except lfme.LFMEError:
+            return "header"
+        if lfme.v2_total(plain, log2) != size:
+            return "length"
+        return None
+    if fmt == "v1":
+        if not (1 <= head[4] <= 15) or size < lfme.V1_HDR + lfme.TAG:
+            return "header"
+        return None
+    return "header"
+
+
+class _Null:
+    def write(self, b):
+        return len(b)
+
+
+def gcm_ok(path: str, keys, ctxs) -> bool:
+    """(키, owner/asset 문맥) 조합 중 하나로 모든 조각의 GCM 태그가 맞으면 True. 평문은 버린다(출력·저장 안 함)."""
+    for k in keys:
+        for owner, asset in ctxs:
+            try:
+                lfme.unseal_file_to(path, _Null(), k, owner, asset)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def load_keys(key_dir: str | None):
+    """키 파일은 읽기만 하고 내용·경로 외 정보를 출력하지 않는다. (키 목록, 이유)."""
+    d = key_dir or os.environ.get("CREDENTIALS_DIRECTORY")
+    if not d or not os.path.isdir(d):
+        return [], "no-credentials"
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        return [], "no-cryptography"
+    keys = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return [], "unreadable"
+    for n in names:
+        if n in ("lfme.key", "comfyui-lfme.key") or re.fullmatch(r"lfme-[A-Za-z0-9_.-]+\.key", n):
+            try:
+                with open(os.path.join(d, n), "rb") as f:
+                    keys.append(lfme.Key(lfme.parse_master(f.read(4096)), n))
+            except (OSError, lfme.LFMEError):
+                continue
+    return keys, ("" if keys else "no-key")
+
+
+def classify(path: str, scan: Scan, tmp: bool = False):
+    """평문이면 종류(image/video/audio/other/symlink/fake-lfme), 검증된 암호문이면 None, 읽기 실패면 ('ERROR', 이유)."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return ("ERROR", e.strerror or "lstat")
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None
+        head = os.read(fd, max(HEAD_N, lfme.V2_HDR + lfme.TAG))
+    except OSError as e:
+        return ("ERROR", e.strerror or "read")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if head.startswith(lfme.MAGIC):
+        why = lfme_structure(head, fst.st_size)
+        if why is not None:
+            return "lfme-tmp-incomplete" if tmp else "fake-lfme"
+        if scan.keys:
+            if gcm_ok(path, scan.keys, scan.ctxs):
+                scan.gcm_ok += 1
+                return None
+            return ("UNVERIFIED", "gcm")
+        return None
+    return media.sniff(head[:HEAD_N], os.path.basename(path)) or _kind_magic(head[:HEAD_N]) or _kind_ext(path) or "other"
+
+
+def _manifest_ok(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MANIFEST_MAX or not path.endswith(".json"):
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            j = json.loads(f.read(MANIFEST_MAX + 1))
+        return isinstance(j, dict) and "lfme_manifest" in j
+    except (OSError, ValueError):
+        return False
+
+
+def walk(root: str, scan: Scan, manifest_only: bool = False, top: bool = True):
+    """재귀 스캔(링크 안 따라감, 숨김 포함). 읽기 실패는 ERROR 로 기록."""
+    try:
+        it = os.scandir(root)
+    except OSError as e:
+        scan.report("ERROR", e.strerror or "scandir", root)
+        return
+    with it:
+        while True:
+            try:
+                e = next(it)
+            except StopIteration:
+                break
+            except OSError as ex:
+                scan.report("ERROR", ex.strerror or "scandir", root)
+                break
+            p = e.path
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError as ex:
+                scan.report("ERROR", ex.strerror or "stat", p)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                scan.report("PLAIN", "symlink", p)
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                walk(p, scan, manifest_only or (top and e.name == MANIFEST_DIR), False)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            scan.files += 1
+            if manifest_only:
+                if not _manifest_ok(p):
+                    scan.report("PLAIN", "manifest-dir", p)
+                continue
+            r = classify(p, scan, tmp=e.name.startswith(".lfme-tmp"))
+            if r is None:
+                continue
+            if isinstance(r, tuple):
+                scan.report(r[0], r[1], p)
+            else:
+                scan.report("PLAIN", r, p)
+
+
+def resolve_roots(args) -> tuple[dict[str, str], set[str]]:
+    """검사할 루트와, 없어도 오류가 아닌 루트(루트에서 유추한 것 중 ComfyUI 가 아직 안 만든 것)."""
+    out: dict[str, str] = {}
+    optional: set[str] = set()
+    if args.input:
+        out["input"] = args.input
+    if args.output:
+        out["output"] = args.output
+    if args.temp:
+        out["temp"] = args.temp
+    if args.root:
+        base = os.path.abspath(args.root)
+        for k in ("input", "output", "temp"):
+            if k not in out:
+                out[k] = os.path.join(base, k)
+                optional.add(k)
+        out["manifests"] = os.path.join(base, MANIFEST_DIR)
+        optional.add("manifests")
+    if not out:
+        base = os.environ.get("LFME_COMFY") or os.environ.get("COMFYUI_PATH") or os.getcwd()
+        out = {k: os.path.join(base, k) for k in ("input", "output", "temp")}
+        out["manifests"] = os.path.join(base, MANIFEST_DIR)
+        optional = {"manifests", "temp"}
+    return {k: os.path.abspath(v) for k, v in out.items()}, optional
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description="input/output/temp 에서 평문(비-LFME, 또는 LFME 흉내만 낸 파일)을 찾습니다. 경로와 종류만 출력합니다.")
+    p.add_argument("root", nargs="?", help="ComfyUI 루트(아래 input/output/temp 와 lfme-manifests 를 봄)")
+    p.add_argument("--input", help="input 디렉터리")
+    p.add_argument("--output", help="output 디렉터리")
+    p.add_argument("--temp", help="temp 디렉터리")
+    p.add_argument("--key-dir", help="GCM 검증용 키 폴더(기본: $CREDENTIALS_DIRECTORY). 없으면 구조만 확인")
+    p.add_argument("--no-gcm", action="store_true", help="GCM 태그 검증을 건너뜀(구조·길이만)")
+    p.add_argument("--require-gcm", action="store_true", help="키가 없어 GCM 을 못 하면 오류(종료 2)")
+    p.add_argument("--owner", default=lfme.DEFAULT_OWNER, help="GCM 검증에 쓸 owner(기본 comfyui)")
+    p.add_argument("--asset", default=lfme.DEFAULT_ASSET, help="GCM 검증에 쓸 asset(기본 media)")
+    p.add_argument("--ctx", action="append", default=[], metavar="OWNER:ASSET",
+                   help="추가 owner:asset 문맥(LF 연동 파일처럼 기본이 아닌 문맥으로 봉인한 파일용, 여러 번 가능; asset 에는 ':' 없음)")
+    args = p.parse_args(argv)
+    try:
+        roots, optional = resolve_roots(args)
+    except Exception as e:
+        print(f"error\t{e}", file=sys.stderr)
+        return 2
+    keys, why = ([], "disabled") if args.no_gcm else load_keys(args.key_dir)
+    if args.require_gcm and not keys:
+        print(f"ERROR\tgcm-key-unavailable({why})\t-", flush=True)
+        return 2
+    ctxs = [(args.owner, args.asset)]
+    for c in args.ctx:
+        o, sep, a = c.rpartition(":")
+        if not sep or not o or not a:
+            print(f"error\t--ctx 는 OWNER:ASSET 형식이어야 해요", file=sys.stderr)
+            return 2
+        ctxs.append((o, a))
+    scan = Scan(keys, ctxs)
+    scanned = []
+    for label, root in roots.items():
+        if not os.path.lexists(root):
+            if label in optional:
+                print(f"note\tmissing\t{safe(root)}", file=sys.stderr)
+                continue
+            scan.report("ERROR", "없는 경로", root)
+            continue
+        if os.path.islink(root) or not os.path.isdir(root):
+            scan.report("PLAIN", "other", root)
+            continue
+        scanned.append(root)
+        walk(root, scan, manifest_only=(label == "manifests"))
+    if not scanned and not scan.errors:
+        scan.report("ERROR", "검사할 폴더가 없음", "-")
+    if scan.plain:
+        return 1
+    if scan.errors:
+        print("note\t읽기 오류가 있어 '평문 없음'을 확인하지 못했어요(위 ERROR 줄)", file=sys.stderr)
+        return 2
+    mode = f"gcm=verified({scan.gcm_ok})" if keys else f"gcm=structure-only({why})"
+    print(f"ok\t0\tplain files under {', '.join(scanned)}\tfiles={scan.files}\t{mode}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:            # 받는 쪽이 먼저 닫음(| head 등): 결과를 다 못 줬으니 성공(0)으로 끝내지 않음
+        try:
+            sys.stdout = None
+        except Exception:
+            pass
+        os._exit(1)

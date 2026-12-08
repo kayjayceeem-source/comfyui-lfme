@@ -1,0 +1,1 @@
+ok	0	plain files under /tmp/lfme-e2e-run/input, /tmp/lfme-e2e-run/output, /tmp/lfme-e2e-run/temp	files=8	gcm=verified(8)

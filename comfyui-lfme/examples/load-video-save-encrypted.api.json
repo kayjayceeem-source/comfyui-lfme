@@ -1,0 +1,12 @@
+{
+  "1": {
+    "class_type": "LFMELoadEncryptedVideo",
+    "inputs": {"file": "video.mp4.lfme", "key_id": "default", "frame_load_cap": 0, "skip_first_frames": 0,
+               "owner": "comfyui", "asset": "media"}
+  },
+  "2": {
+    "class_type": "LFMESaveVideoEncrypted",
+    "inputs": {"images": ["1", 0], "audio": ["1", 1], "fps": ["1", 2], "filename_prefix": "lfme", "crf": 19,
+               "key_id": "default", "owner": "comfyui", "asset": "media"}
+  }
+}

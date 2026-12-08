@@ -1,0 +1,28 @@
+== 샌드박스 --undo 재현(임시 폴더, 실제 시스템 경로·워크스테이션은 안 건드림)
+   기대: 시스템 python 755 유지, 링크로 바꿔친 파일 600 유지, main.py 는 640 으로 되돌림, 사라진 temp 가 있어도 끝까지
+--- rv3 (예전)  --undo  [temp 파일이 사라진 경우: C-M1 중간에 죽음]: exit=1
+  system python  0o755 -> 0o755
+  victim file    0o600 -> 0o600
+  main.py        0o600 -> 0o600
+  출력: Traceback (most recent call last): | File "<string>", line 6, in <module> | os.chown(path, int(ug.split(":")[0]), int(ug.split(":")[1])) | ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+--- rv3 (예전)  --undo  [사라진 파일 없음: C-H2 링크를 따라가 대상 권한 변경]: exit=0
+  system python  0o755 -> 0o777   <-- 바뀜
+  victim file    0o600 -> 0o644   <-- 바뀜
+  main.py        0o600 -> 0o640   <-- 바뀜
+  출력: 되돌림 끝: /tmp/lfme-undo-hgf8m3el/cu-owners.txt
+--- rv4 (수정)  --undo: exit=0
+  system python  0o755 -> 0o755
+  victim file    0o600 -> 0o600
+  main.py        0o600 -> 0o640   <-- 바뀜
+  출력: 되돌림 끝: 기록 /tmp/lfme-undo-s0ov1ene/cu-owners.txt | 되돌림 1 · 이미 같음 5 · 건너뜀 링크 1 · 없음 1 · 바뀜 0 · 하드링크 0 · 범위 밖 0 · 기타 0 · 형식 오류 0 · 오류 0 | 건너뜀(missing): '/tmp/lfme-undo-s0ov1ene/home/accel/ComfyUI/temp/gone.png' | 건너뜀(link): '/tmp/lfme-undo-s0ov1ene/home/accel/ComfyUI/input/a.png'
+--- rv4 (수정)  --undo (예전 형식 기록): exit=0
+  system python  0o755 -> 0o755
+  victim file    0o600 -> 0o600
+  main.py        0o600 -> 0o640   <-- 바뀜
+  출력: 되돌림 끝: 기록 /tmp/lfme-undo-qf9scpjq/cu-owners.txt | 되돌림 1 · 이미 같음 5 · 건너뜀 링크 2 · 없음 1 · 바뀜 0 · 하드링크 0 · 범위 밖 0 · 기타 0 · 형식 오류 0 · 오류 0 | 건너뜀(missing): '/tmp/lfme-undo-qf9scpjq/home/accel/ComfyUI/temp/gone.png' | 건너뜀(link): '/tmp/lfme-undo-qf9scpjq/home/accel/ComfyUI/input/a.png'
+--- rv4 (수정)  --undo --dry-run: exit=0
+  system python  0o755 -> 0o755
+  victim file    0o600 -> 0o600
+  main.py        0o600 -> 0o600
+  출력: [dry-run] 바뀐 것 없음. 되돌릴 예정: 기록 /tmp/lfme-undo-n9helgzz/cu-owners.txt | 되돌릴 1 · 이미 같음 5 · 건너뜀 링크 1 · 없음 1 · 바뀜 0 · 하드링크 0 · 범위 밖 0 · 기타 0 · 형식 오류 0 · 오류 0 | 건너뜀(missing): '/tmp/lfme-undo-n9helgzz/home/accel/ComfyUI/temp/gone.png' | 건너뜀(link): '/tmp/lfme-undo-n9helgzz/home/accel/ComfyUI/input/a.png'
+RESULT OK

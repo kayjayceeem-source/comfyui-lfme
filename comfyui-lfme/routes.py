@@ -1,0 +1,537 @@
+"""ComfyUI 서버(PromptServer)에 붙는 /lfme/* route. 별도 웹 서버 없음.
+
+- GET  /lfme/list                     encrypted 폴더 목록(이름·크기만)
+- GET  /lfme/view?type=&file=&thumb=&dl=  메모리에서 복호화해 스트리밍(Range 지원). thumb=1 이면 작은 JPEG.
+- POST /lfme/upload?mode=stage|store  여러 파일 업로드. stage = 메모리 보관(업로드 노드), store = 바로 암호화(보관함 탭)
+- POST /lfme/zip    {files:[{type,file}]}  고른 파일을 복호화하며 zip 으로 스트리밍
+- POST /lfme/delete {files:[{type,file}]}  암호 파일 삭제
+
+모든 응답: Cache-Control: no-store. 디스크에 평문을 쓰지 않음. 경로는 encrypted 안만(vault, O_NOFOLLOW·dir_fd).
+교차 출처 차단: Sec-Fetch-Site: cross-site 거부, Origin 이 있으면 Host 와 같아야 함.
+POST 는 X-LFME: 1 헤더 필수(다른 사이트의 폼·단순 요청은 이 헤더를 못 붙임).
+추가로 피어 IP·Host 허용 목록과 보관함 비밀번호 세션(쿠키)이 필요하다. 키·평문은 로그에 남기지 않는다.
+삭제는 LFME_ALLOW_DELETE=1 일 때만. LFME_ROUTES=0 이면 라우트를 등록하지 않는다.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import queue
+import re
+import threading
+import time
+import zipfile
+from urllib.parse import urlsplit
+
+from aiohttp import web
+
+from . import auth, lfme, vault
+from . import nodes as N
+
+NO_STORE = {"Cache-Control": "no-store, private, max-age=0", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer"}
+ZIP_MAX_FILES = int(os.environ.get("LFME_ZIP_MAX_FILES", "500"))
+ZIP_MAX_BYTES = int(os.environ.get("LFME_ZIP_MAX_MB", "4096")) * 1024 * 1024
+THUMB_PX = 320
+THUMB_MAX_VIDEO = int(os.environ.get("LFME_THUMB_MAX_VIDEO_MB", "1024")) * 1024 * 1024
+_THUMB_SEM = threading.BoundedSemaphore(2)        # 미리보기가 워크플로 실행 CPU 를 덜 뺏게
+_UPLOAD_LOCK = asyncio.Semaphore(max(1, vault.UPLOAD_SEM_N))
+_ZIP_SEM = asyncio.Semaphore(max(1, vault.ZIP_SEM_N))
+ALLOW_DELETE = os.environ.get("LFME_ALLOW_DELETE", "") in ("1", "true", "yes")
+
+
+def _hdr(**kw):
+    h = dict(NO_STORE)
+    h.update(kw)
+    return h
+
+
+def _err(status: int, msg: str):
+    return web.json_response({"error": msg}, status=status, headers=_hdr())
+
+
+def origin_ok(req, state_changing: bool) -> bool:
+    if req.headers.get("Sec-Fetch-Site", "") == "cross-site":
+        return False
+    o = req.headers.get("Origin")
+    if o:
+        if o == "null":
+            return False
+        if urlsplit(o).netloc.lower() != (req.host or "").lower():
+            return False
+    if state_changing and req.headers.get("X-LFME") != "1":
+        return False
+    return True
+
+
+def _q(req):
+    kind = req.query.get("type", "output")
+    f = req.query.get("file", "")
+    kid = req.query.get("key_id", "default")
+    owner = req.query.get("owner", lfme.DEFAULT_OWNER)
+    asset = req.query.get("asset", lfme.DEFAULT_ASSET)
+    vault.split_rel(f)
+    if kind not in ("input", "output", "temp"):
+        raise ValueError("type 은 input, output 또는 temp")
+    return kind, f, kid, owner, asset
+
+
+def _disp_name(rel: str) -> str:
+    n = os.path.basename(rel)
+    n = n[:-5] if n.endswith(".lfme") else n
+    return re.sub(r'[^A-Za-z0-9._-]', "_", n) or "file"
+
+
+async def list_handler(req):
+    if not origin_ok(req, False):
+        return _err(403, "다른 출처 요청은 막혀 있어요")
+    def work():
+        return {"input": vault.list_enc("input"), "output": vault.list_enc("output"), "key_ids": vault.key_ids()}
+    return web.json_response(await asyncio.to_thread(work), headers=_hdr())
+
+
+# ---------- view ----------
+def _thumb(kind, f, kid, owner, asset) -> bytes:
+    from PIL import Image
+    with _THUMB_SEM:
+        fd = vault.open_enc_file(kind, f)
+        try:
+            key = vault.load_key(kid)
+            k = vault.kind_of_name(f)
+            if k == "video":
+                with os.fdopen(os.dup(fd), "rb", buffering=0) as fh:
+                    if lfme.plain_size(fh) > THUMB_MAX_VIDEO:
+                        raise ValueError("영상이 커서 썸네일을 만들지 않아요")
+                with vault.decrypt_fd_to_mem(fd, key, owner, asset) as m:
+                    import subprocess
+                    r = subprocess.run([N._ffmpeg(), "-v", "error", "-nostdin", *N.FF_IN, "-i", m.path, "-map", "0:v:0",
+                                        "-frames:v", "1", "-vf", f"scale='min({THUMB_PX},iw)':-2", "-f", "image2pipe",
+                                        "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
+                                       capture_output=True, pass_fds=(m.fd,), timeout=60, env=N._child_env())
+                    if r.returncode != 0 or not r.stdout:
+                        raise RuntimeError(f"썸네일 실패: {N._err(r.stderr)}")
+                    dur = None
+                    try:
+                        info = N._probe(m)
+                        d = (info.get("format") or {}).get("duration")
+                        if d is not None:
+                            dur = float(d)
+                    except Exception:
+                        dur = None
+                    return r.stdout, dur
+            buf = io.BytesIO()
+            lfme.unseal_file_to(fd, buf, key, owner, asset)
+        finally:
+            os.close(fd)
+        try:
+            buf.seek(0)
+            Image.init()
+            im = Image.open(buf, formats=[x for x in N.PIL_FORMATS if x in Image.OPEN])
+            if im.width * im.height > N.MAX_PIXELS:
+                raise ValueError("사진이 너무 커요")
+            im.draft("RGB", (THUMB_PX * 2, THUMB_PX * 2))
+            from PIL import ImageOps
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((THUMB_PX, THUMB_PX))
+            out = io.BytesIO()
+            im.save(out, "JPEG", quality=80)
+            return out.getvalue(), None
+        finally:
+            buf.seek(0); buf.truncate(0)
+
+
+def _parse_range(h: str | None, size: int):
+    if not h or not h.startswith("bytes=") or "," in h:
+        return None
+    a, _, b = h[6:].strip().partition("-")
+    try:
+        if a == "":
+            n = int(b)
+            if n <= 0:
+                return "bad"
+            return max(0, size - n), size - 1
+        s = int(a)
+        e = int(b) if b else size - 1
+    except ValueError:
+        return "bad"
+    if s >= size or e < s:
+        return "bad"
+    return s, min(e, size - 1)
+
+
+async def view_handler(req):
+    if not origin_ok(req, False):
+        return _err(403, "다른 출처 요청은 막혀 있어요")
+    try:
+        kind, f, kid, owner, asset = _q(req)
+    except (ValueError, TypeError) as e:
+        return _err(400, str(e))
+    if req.query.get("thumb") == "1":
+        try:
+            packed = await asyncio.to_thread(_thumb, kind, f, kid, owner, asset)
+            data, dur = packed if isinstance(packed, tuple) else (packed, None)
+        except (ValueError, lfme.LFMEError, RuntimeError, OSError) as e:
+            return _err(404 if isinstance(e, ValueError) else 422, str(e))
+        except Exception:
+            return _err(422, "썸네일을 만들 수 없어요")
+        h = _hdr()
+        if dur is not None and dur >= 0:
+            h["X-LFME-Duration"] = f"{dur:.3f}"
+        return web.Response(body=data, content_type="image/jpeg", headers=h)
+    ext = vault.inner_ext(f)
+    ctype = vault.MIME.get(ext, "application/octet-stream")
+    dl = req.query.get("dl") == "1" or ctype == "application/octet-stream" or ext in ("heic", "heif")
+    try:
+        fd = vault.open_enc_file(kind, f)
+    except (ValueError, TypeError) as e:
+        return _err(404, str(e))
+    fh = os.fdopen(fd, "rb", buffering=0)
+    try:
+        key = await asyncio.to_thread(vault.load_key, kid)
+        kind_r, r = await asyncio.to_thread(lfme.open_reader, fh, key, owner, asset)
+        size = len(r) if kind_r == "v1" else r.size
+        rng = _parse_range(req.headers.get("Range"), size) if size else None
+        if rng == "bad":
+            fh.close()
+            return web.Response(status=416, headers=_hdr(**{"Content-Range": f"bytes */{size}"}))
+        s, e = rng if rng else (0, size - 1)
+        h = _hdr(**{"Accept-Ranges": "bytes", "Content-Type": ctype,
+                    "Content-Disposition": f'{"attachment" if dl else "inline"}; filename="{_disp_name(f)}"',
+                    "Content-Security-Policy": "sandbox; default-src 'none'"})
+        if rng:
+            h["Content-Range"] = f"bytes {s}-{e}/{size}"
+        first = b""
+        gen = None
+        if size and kind_r == "v1":
+            first = r[s:e + 1]
+        elif size:
+            gen = r.iter_range(s, e)
+
+            def nxt():
+                out = []
+                n = 0
+                for x in gen:
+                    out.append(x)
+                    n += len(x)
+                    if n >= 1 << 20:
+                        break
+                return b"".join(out)
+            first = await asyncio.to_thread(nxt)       # 첫 묶음을 검증한 뒤에야 응답 시작(변조면 422)
+        resp = web.StreamResponse(status=206 if rng else 200, headers=h)
+        resp.content_length = max(0, e - s + 1) if size else 0
+        await resp.prepare(req)
+        if first:
+            await resp.write(first)
+        while gen is not None:
+            b = await asyncio.to_thread(nxt)
+            if not b:
+                break
+            await resp.write(b)
+        await resp.write_eof()
+        return resp
+    except (lfme.LFMEError, RuntimeError) as e:
+        if "resp" in locals() and resp.prepared:
+            raise          # 이미 보낸 뒤면 연결을 끊음(검증 안 된 평문은 보내지 않음)
+        return _err(422, str(e))
+    except (ConnectionResetError, asyncio.CancelledError):
+        raise
+    finally:
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+
+# ---------- upload ----------
+async def upload_handler(req):
+    if not origin_ok(req, True):
+        return _err(403, "다른 출처 요청은 막혀 있어요(X-LFME 헤더 필요)")
+    mode = req.query.get("mode", "stage")
+    kid = req.query.get("key_id", "default")
+    name_mode = req.query.get("name_mode", "keep")
+    if mode not in ("stage", "store") or name_mode not in ("keep", "random"):
+        return _err(400, "mode/name_mode 값이 틀려요")
+    key = None
+    if mode == "store":
+        try:
+            key = await asyncio.to_thread(vault.load_key, kid)
+        except RuntimeError as e:
+            return _err(422, str(e))
+    vault.STAGE.sweep()
+    got = False
+    try:
+        await asyncio.wait_for(_UPLOAD_LOCK.acquire(), timeout=30)
+        got = True
+    except Exception:
+        return _err(429, "업로드가 혼잡해요. 잠시 뒤에 다시 시도하세요")
+    try:
+        return await _upload_body(req, mode, key, name_mode)
+    finally:
+        if got:
+            _UPLOAD_LOCK.release()
+
+
+async def _upload_body(req, mode, key, name_mode):
+    try:
+        reader = await req.multipart()
+    except Exception:
+        return _err(400, "multipart 형식이 아니에요")
+    done, errors = [], []
+    count = 0
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name != "file" or not part.filename:
+            await part.release()
+            continue
+        count += 1
+        if count > vault.UPLOAD_MAX_FILES:
+            await part.release()
+            errors.append({"name": part.filename, "error": "파일 수 상한 초과"})
+            continue
+        name = part.filename
+        mem = vault.MemFile("lfme-up", limit=vault.UPLOAD_MAX)
+        ok = False
+        try:
+            budget = vault.STAGE_MAX - vault.STAGE.total() if mode == "stage" else vault.UPLOAD_MAX
+            n = 0
+            while True:
+                chunk = await part.read_chunk(1 << 20)
+                if not chunk:
+                    break
+                n += len(chunk)
+                if n > vault.UPLOAD_MAX or n > budget:
+                    raise ValueError("크기 상한을 넘었어요")
+                mem.write(chunk)
+            kind = vault.sniff(mem.head(64), name)
+            if kind is None:
+                raise ValueError("사진(png/jpg/webp/gif/heic/avif/bmp)·영상(mp4/mov/m4v/mkv/webm/avi)만 받아요")
+            if mode == "stage":
+                tok = vault.STAGE.put(mem, name, kind)
+                done.append({"token": tok, "name": vault.safe_name(name), "kind": kind, "size": n})
+                ok = True                       # mem 은 STAGE 가 가짐
+            else:
+                if not vault.store_fits(n):
+                    raise ValueError("보관함 저장 상한(LFME_STORE_MAX_MB)을 넘어요")
+                rel = await asyncio.to_thread(vault.store_upload, mem, name, kind, key, name_mode)
+                done.append({"type": "input", "file": rel, "kind": kind, "size": n})
+        except ValueError as e:
+            errors.append({"name": vault.safe_name(name), "error": str(e)})
+            try:
+                await part.release()
+            except Exception:
+                pass
+        finally:
+            if not ok:
+                mem.close()
+    return web.json_response({"ok": done, "errors": errors}, headers=_hdr())
+
+
+# ---------- zip ----------
+class _QW(io.RawIOBase):
+    """zipfile 이 쓰는 바이트를 큐로(디스크 없음). 탐색 불가 스트림 → zipfile 이 데이터 서술자 사용."""
+
+    def __init__(self, q):
+        self.q = q
+        self.buf = bytearray()
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        self.buf += b
+        if len(self.buf) >= 1 << 20:
+            self.q.put(bytes(self.buf))
+            self.buf.clear()
+        return len(b)
+
+    def flush(self):
+        if self.buf:
+            self.q.put(bytes(self.buf))
+            self.buf.clear()
+
+
+def _check_files(body) -> list[tuple[str, str]]:
+    fs = body.get("files") if isinstance(body, dict) else None
+    if not isinstance(fs, list) or not fs:
+        raise ValueError("files 가 비어 있어요")
+    if len(fs) > ZIP_MAX_FILES:
+        raise ValueError(f"파일이 너무 많아요(상한 {ZIP_MAX_FILES})")
+    out = []
+    for x in fs:
+        if not isinstance(x, dict):
+            raise ValueError("files 형식이 틀려요")
+        t, f = x.get("type"), x.get("file")
+        if t not in ("input", "output"):
+            raise ValueError("type 은 input 또는 output")
+        vault.split_rel(f)
+        out.append((t, f))
+    return out
+
+
+def _zip_worker(items, key, q, err):
+    try:
+        qw = _QW(q)
+        zf = zipfile.ZipFile(qw, "w", compression=zipfile.ZIP_STORED, allowZip64=True)
+        used = set()
+        for t, f, mtime in items:
+            nm = f"{t}/{f[:-5] if f.endswith('.lfme') else f}"
+            base, i = nm, 1
+            while nm in used:
+                stem, dot, ext = base.rpartition(".")
+                nm = f"{stem}_{i}.{ext}" if dot else f"{base}_{i}"
+                i += 1
+            used.add(nm)
+            zi = zipfile.ZipInfo(nm, date_time=time.localtime(max(mtime, 315532800))[:6])
+            zi.compress_type = zipfile.ZIP_STORED
+            zi.external_attr = 0o600 << 16
+            fd = vault.open_enc_file(t, f)
+            try:
+                with os.fdopen(fd, "rb", buffering=0) as fh, zf.open(zi, "w", force_zip64=True) as w:
+                    lfme.unseal_file_to(fh, w, key)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        zf.close()
+        qw.flush()
+    except BaseException as e:      # noqa: BLE001
+        err.append(e)
+    finally:
+        for it in items:
+            try:
+                os.close(it[2])
+            except OSError:
+                pass
+        q.put(None)
+
+
+def _plain_size_of(kind, f):
+    fd = vault.open_enc_file(kind, f)
+    try:
+        with os.fdopen(os.dup(fd), "rb", buffering=0) as fh:
+            return lfme.plain_size(fh), int(os.fstat(fd).st_mtime)
+    finally:
+        os.close(fd)
+
+
+async def zip_handler(req):
+    if not origin_ok(req, True):
+        return _err(403, "다른 출처 요청은 막혀 있어요(X-LFME 헤더 필요)")
+    try:
+        body = await req.json()
+        files = _check_files(body)
+        kid = body.get("key_id", "default")
+        key = await asyncio.to_thread(vault.load_key, kid)
+    except (ValueError, TypeError) as e:
+        return _err(400, str(e))
+    except RuntimeError as e:
+        return _err(422, str(e))
+    # 크기만 먼저 확인하고 fd 는 나중에 하나씩 연다(B-M1)
+    items, total = [], 0
+    try:
+        for kind, f in files:
+            sz, mtime = _plain_size_of(kind, f)
+            total += sz
+            if total > ZIP_MAX_BYTES:
+                raise ValueError(f"총 크기가 상한({ZIP_MAX_BYTES >> 20} MB)을 넘어요")
+            items.append((kind, f, mtime))
+    except (ValueError, TypeError, lfme.LFMEError) as e:
+        return _err(400, str(e))
+    got = False
+    try:
+        await asyncio.wait_for(_ZIP_SEM.acquire(), timeout=30)
+        got = True
+    except Exception:
+        return _err(429, "zip 이 혼잡해요. 잠시 뒤에 다시 시도하세요")
+    q: queue.Queue = queue.Queue(maxsize=8)
+    err: list = []
+    th = threading.Thread(target=_zip_worker, args=(items, key, q, err), daemon=True)
+    try:
+        resp = web.StreamResponse(status=200, headers=_hdr(**{
+            "Content-Type": "application/zip",
+            "Content-Disposition": f'attachment; filename="lfme-{time.strftime("%Y%m%d-%H%M%S")}.zip"'}))
+        await resp.prepare(req)
+        th.start()
+        try:
+            while True:
+                b = await asyncio.to_thread(q.get)
+                if b is None:
+                    break
+                await resp.write(b)
+        except (ConnectionResetError, asyncio.CancelledError):
+            while th.is_alive():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(0.01)
+            raise
+        if err:
+            # 중간 실패: zip 을 끝내지 않고 연결을 끊는다(받은 쪽에서 깨진 zip 으로 보임)
+            raise ConnectionResetError("zip 중단: " + str(err[0])[:100])
+        await resp.write_eof()
+        return resp
+    finally:
+        if got:
+            _ZIP_SEM.release()
+
+
+async def delete_handler(req):
+    if not origin_ok(req, True):
+        return _err(403, "다른 출처 요청은 막혀 있어요(X-LFME 헤더 필요)")
+    if os.environ.get("LFME_ALLOW_DELETE", "") not in ("1", "true", "yes"):
+        return _err(403, "삭제가 꺼져 있어요(LFME_ALLOW_DELETE=1 일 때만)")
+    try:
+        files = _check_files(await req.json())
+    except (ValueError, TypeError) as e:
+        return _err(400, str(e))
+    done, errors = [], []
+    for t, f in files:
+        try:
+            vault.delete_enc_file(t, f)
+            done.append({"type": t, "file": f})
+        except (ValueError, OSError) as e:
+            errors.append({"type": t, "file": f, "error": str(e)})
+    return web.json_response({"ok": done, "errors": errors}, headers=_hdr())
+
+
+def register(routes) -> None:
+    routes.get("/lfme/list")(list_handler)
+    routes.get("/lfme/view")(view_handler)
+    routes.get("/lfme/auth")(auth.auth_status)
+    routes.post("/lfme/login")(auth.login_handler)
+    routes.post("/lfme/logout")(auth.logout_handler)
+    routes.post("/lfme/upload")(upload_handler)
+    routes.post("/lfme/zip")(zip_handler)
+    routes.post("/lfme/delete")(delete_handler)
+
+
+def make_app() -> web.Application:
+    """테스트용: 같은 handler 로 작은 앱."""
+    rt = web.RouteTableDef()
+    register(rt)
+    app = web.Application(middlewares=[auth.middleware])
+    app.add_routes(rt)
+    return app
+
+
+def _routes_enabled() -> bool:
+    return os.environ.get("LFME_ROUTES", "1") not in ("0", "false", "no")
+
+
+REGISTERED = False
+try:
+    if _routes_enabled():
+        from server import PromptServer
+        register(PromptServer.instance.routes)
+        app = getattr(PromptServer.instance, "app", None)
+        if app is not None and auth.middleware not in getattr(app, "middlewares", []):
+            app.middlewares.append(auth.middleware)
+        REGISTERED = True
+except Exception:          # ComfyUI 밖(테스트·CLI)에서는 route 없음
+    pass

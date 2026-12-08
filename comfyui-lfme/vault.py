@@ -1,0 +1,569 @@
+"""공용 부분: 키, encrypted 폴더 안 경로(fd 기준), 메모리 파일, 업로드 임시 보관, 암호화 저장.
+
+- 경로: input/encrypted, output/encrypted 안만. 폴더 fd 에서 한 요소씩 O_NOFOLLOW 로 연다(L-2 TOCTOU 방지).
+- 평문은 memfd(이름 없는 메모리 파일)에만. 디스크 임시 파일은 암호문(.lfme-tmp-*)만.
+- 키는 $CREDENTIALS_DIRECTORY 의 lfme.key 또는 comfyui-lfme.key(systemd 254–256 이름 바꾸기 없음), lfme-<id>.key 에서만.
+- 웹·노드 입력으로 키를 받지 않는다. 보관함 라우트 비밀번호와는 별개.
+"""
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import shutil
+import stat
+import tempfile
+import threading
+import time
+
+import folder_paths
+
+from . import lfme
+
+SUB = "encrypted"
+KINDS = ("image", "video")
+TMP_PREFIX = ".lfme-tmp-"
+_SHM = f"/dev/shm/comfyui-lfme-{os.getuid()}"
+_KEY_RE = re.compile(r"^lfme(?:-([A-Za-z0-9_]{1,32}))?\.key$")
+_O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _env_mb(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default)) * 1024 * 1024
+    except ValueError:
+        return default * 1024 * 1024
+
+
+UPLOAD_MAX = _env_mb("LFME_UPLOAD_MAX_MB", 512)         # 파일 하나(B-M1)
+STAGE_MAX = _env_mb("LFME_STAGE_MAX_MB", 2048)          # 메모리에 잠시 둘 총량
+STORE_MAX = _env_mb("LFME_STORE_MAX_MB", 32768)         # input/encrypted 총량
+STAGE_TTL = int(os.environ.get("LFME_STAGE_TTL_S", "3600"))
+UPLOAD_MAX_FILES = int(os.environ.get("LFME_UPLOAD_MAX_FILES", "500"))
+UPLOAD_SEM_N = int(os.environ.get("LFME_UPLOAD_CONCUR", "2"))
+ZIP_SEM_N = int(os.environ.get("LFME_ZIP_CONCUR", "2"))
+
+
+# ---------- 키 ----------
+def _cred_dir() -> str | None:
+    d = os.environ.get("CREDENTIALS_DIRECTORY")
+    return d if d and os.path.isdir(d) else None
+
+
+def _key_names(kid: str) -> list[str]:
+    """default 는 lfme.key 와 comfyui-lfme.key 둘 다 시도(A-M4r: systemd 254–256 은 이름을 안 바꿈)."""
+    if kid == "default":
+        return ["lfme.key", "comfyui-lfme.key"]
+    return [f"lfme-{kid}.key"]
+
+
+def key_ids() -> list[str]:
+    d = _cred_dir()
+    ids = []
+    if d:
+        for n in sorted(os.listdir(d)):
+            if n == "comfyui-lfme.key":
+                ids.append("default")
+                continue
+            m = _KEY_RE.match(n)
+            if m:
+                ids.append(m.group(1) or "default")
+    ids = list(dict.fromkeys(ids))
+    ids.sort(key=lambda x: (x != "default", x))
+    return ids or ["default"]
+
+
+def load_key(kid: str) -> lfme.Key:
+    """키가 없거나 못 읽으면 이 노드만 오류(M-4: ComfyUI 는 계속 뜬다)."""
+    d = _cred_dir()
+    if not d:
+        raise RuntimeError("LFME 키가 없어요: comfyui.service 에 키 credential 이 안 들어왔어요(README '키 문제 해결')")
+    if kid != "default" and not re.fullmatch(r"[A-Za-z0-9_]{1,32}", kid or ""):
+        raise RuntimeError("키 id 형식이 틀려요")
+    last = None
+    for name in _key_names(kid):
+        try:
+            fd = os.open(os.path.join(d, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                raw = os.read(fd, 256)
+            finally:
+                os.close(fd)
+            try:
+                return lfme.Key(lfme.parse_master(raw), kid)
+            finally:
+                raw = None
+        except OSError as e:
+            last = e
+            continue
+    raise RuntimeError(f"LFME 키 '{kid}' 를 읽을 수 없어요") from None
+
+
+# ---------- 경로 ----------
+
+def store_usage() -> int:
+    """input/encrypted 아래 암호문 총량(바이트)."""
+    try:
+        root = os.path.join(folder_paths.get_input_directory(), SUB)
+    except Exception:
+        return 0
+    n = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if not fn.endswith(".lfme") or fn.startswith("."):
+                continue
+            try:
+                n += os.stat(os.path.join(dirpath, fn), follow_symlinks=False).st_size
+            except OSError:
+                pass
+    return n
+
+
+def store_fits(extra: int) -> bool:
+    return store_usage() + extra <= STORE_MAX
+
+
+def root_of(kind: str) -> str:
+    if kind == "input":
+        return folder_paths.get_input_directory()
+    if kind == "output":
+        return folder_paths.get_output_directory()
+    if kind == "temp":
+        return folder_paths.get_temp_directory()
+    raise ValueError("type 은 input, output 또는 temp 여야 해요")
+
+
+def split_rel(name) -> list[str]:
+    if not isinstance(name, str):
+        raise TypeError("파일 이름은 문자열이어야 해요")
+    if not name or "\x00" in name or "\\" in name or name.startswith("/") or len(name) > 1024:
+        raise ValueError("파일 이름이 올바르지 않아요")
+    parts = name.split("/")
+    for p in parts:
+        if p in ("", ".", "..") or p.startswith(".") or len(p.encode()) > 255:
+            raise ValueError("파일 이름이 올바르지 않아요")
+    return parts
+
+
+def open_enc_dir(kind: str, create: bool = False) -> int:
+    """<root>/encrypted 폴더 fd. encrypted 자체가 심볼릭 링크면 거부."""
+    base = os.path.realpath(root_of(kind))
+    rfd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if create:
+            try:
+                os.mkdir(SUB, 0o700, dir_fd=rfd)
+            except FileExistsError:
+                pass
+        try:
+            return os.open(SUB, _O_DIR, dir_fd=rfd)
+        except OSError:
+            raise ValueError("encrypted 폴더가 없거나 심볼릭 링크예요") from None
+    finally:
+        os.close(rfd)
+
+
+def _walk_dirs(dfd: int, parts: list[str], create: bool = False) -> int:
+    """dfd 에서 parts 폴더들을 O_NOFOLLOW 로 내려간 fd(새 fd). dfd 는 닫지 않는다."""
+    cur = os.dup(dfd)
+    try:
+        for p in parts:
+            if create:
+                try:
+                    os.mkdir(p, 0o700, dir_fd=cur)
+                except FileExistsError:
+                    pass
+            nxt = os.open(p, _O_DIR, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except OSError:
+        os.close(cur)
+        raise ValueError("허용된 폴더 밖이거나 없는 폴더예요") from None
+
+
+def open_enc_file(kind: str, rel) -> int:
+    """encrypted 안 일반 파일만 → 읽기 fd. 심볼릭 링크(폴더·파일)·.. ·숨김 거부."""
+    parts = split_rel(rel)
+    efd = open_enc_dir(kind)
+    try:
+        dfd = _walk_dirs(efd, parts[:-1])
+    finally:
+        os.close(efd)
+    try:
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
+        except OSError:
+            raise ValueError(f"파일이 없어요: {rel}") from None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise ValueError(f"파일이 없어요: {rel}")
+        os.set_blocking(fd, True)
+        return fd
+    finally:
+        os.close(dfd)
+
+
+def enc_path(kind: str, rel) -> str:
+    """검사만 하고 문자열 경로를 돌려준다(표시·IS_CHANGED 용). 실제 열기는 open_enc_file."""
+    os.close(open_enc_file(kind, rel))
+    return os.path.join(os.path.realpath(root_of(kind)), SUB, rel)
+
+
+def delete_enc_file(kind: str, rel) -> None:
+    parts = split_rel(rel)
+    if not parts[-1].endswith(".lfme"):
+        raise ValueError(".lfme 파일만 지울 수 있어요")
+    efd = open_enc_dir(kind)
+    try:
+        dfd = _walk_dirs(efd, parts[:-1])
+    finally:
+        os.close(efd)
+    try:
+        st = os.stat(parts[-1], dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("일반 파일이 아니에요")
+        os.unlink(parts[-1], dir_fd=dfd)
+    except FileNotFoundError:
+        raise ValueError(f"파일이 없어요: {rel}") from None
+    finally:
+        os.close(dfd)
+
+
+def list_enc(kind: str, prefix: str = "") -> list[dict]:
+    """encrypted(/prefix) 안 파일 목록. 심볼릭 링크·숨김 파일 제외."""
+    out = []
+    base = os.path.join(os.path.realpath(root_of(kind)), SUB)
+    top = os.path.join(base, prefix) if prefix else base
+    if not os.path.isdir(top) or os.path.islink(top) or os.path.islink(base):
+        return out
+    for r, dirs, files in os.walk(top):
+        dirs[:] = sorted(x for x in dirs if not x.startswith(".") and not os.path.islink(os.path.join(r, x)))
+        for n in sorted(files):
+            if n.startswith("."):
+                continue
+            p = os.path.join(r, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            out.append({"type": kind, "file": os.path.relpath(p, base), "size": st.st_size,
+                        "mtime": int(st.st_mtime), "kind": kind_of_name(n)})
+    return out
+
+
+from .media import IMAGE_EXT, VIDEO_EXT, MIME, inner_ext, kind_of_name, sniff, sniff_video_in, safe_name  # noqa: E402,F401
+
+
+# ---------- 경로가 필요한 다른 노드에 넘길 메모리 파일 ----------
+PATH_TTL = int(os.environ.get("LFME_PATH_TTL_S", "3600"))
+_EXPOSED: list = []            # (MemFile, 만든 시각)
+EXPOSED_NODES: set = set()     # 지난 실행에서 path 를 낸 노드(다음 실행에서 캐시 대신 다시 실행)
+_EXP_LOCK = threading.Lock()
+
+
+PATH_MODE = os.environ.get("LFME_PATH_MODE", "memfd")      # memfd(기본) | shm
+
+
+class ShmPath:
+    """LFME_PATH_MODE=shm: /dev/shm(램, 디스크 아님)의 0700 폴더에 0600 파일. 자식 프로세스(ffmpeg)도 열 수 있고 확장자가 붙음.
+    memfd 보다 약함: 실행 중에는 같은 계정 프로세스가 이름으로 열 수 있음. 실행이 끝나면 지움."""
+
+    def __init__(self, data, ext: str):
+        os.makedirs(_SHM, mode=0o700, exist_ok=True)
+        st = os.stat(_SHM, follow_symlinks=False)
+        if os.path.islink(_SHM) or stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o077) or st.st_uid != os.getuid():
+            raise RuntimeError("/dev/shm 임시 폴더 권한·소유자가 이상해요")
+        self.path = os.path.join(_SHM, f"lfme-{secrets.token_hex(8)}.{ext}")
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            mv = memoryview(data)
+            while mv:
+                mv = mv[os.write(fd, mv):]
+        except BaseException:
+            os.close(fd); self.close(); raise
+        os.close(fd)
+
+    def close(self):
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def _register(obj, uid):
+    now = time.time()
+    with _EXP_LOCK:
+        for o, t in [x for x in _EXPOSED if now - x[1] > PATH_TTL]:
+            o.close(); _EXPOSED.remove((o, t))
+        _EXPOSED.append((obj, now))
+        EXPOSED_NODES.add(str(uid))
+
+
+def expose(mem, uid) -> str:
+    """mem(memfd)을 프롬프트가 끝날 때까지 열어 두고 '/proc/<pid>/fd/N' 경로를 준다. 디스크 평문 없음."""
+    _register(mem, uid)
+    return f"/proc/{os.getpid()}/fd/{mem.fd}"
+
+
+def expose_bytes(data, ext: str, uid) -> str:
+    """평문 bytes → 경로(LFME_PATH_MODE 에 따라 memfd 또는 /dev/shm). 프롬프트가 끝나면 닫힘/지움."""
+    if PATH_MODE == "shm":
+        o = ShmPath(data, ext)
+        _register(o, uid)
+        return o.path
+    m = MemFile(f"lfme-path.{ext}")
+    try:
+        m.write(data)
+    except BaseException:
+        m.close(); raise
+    return expose(m, uid)
+
+
+def close_exposed() -> int:
+    with _EXP_LOCK:
+        n = len(_EXPOSED)
+        for m, _ in _EXPOSED:
+            m.close()
+        _EXPOSED.clear()
+    return n
+
+
+# ---------- 메모리 파일 ----------
+class MemFile:
+    """평문을 담는 이름 없는 메모리 파일(memfd). 안 되면 /dev/shm 0700 폴더의 파일을 열자마자 unlink."""
+
+    def __init__(self, name="lfme", limit: int | None = None):
+        self.limit = limit
+        try:
+            self.fd = os.memfd_create(name, os.MFD_CLOEXEC)
+        except (AttributeError, OSError):
+            os.makedirs(_SHM, mode=0o700, exist_ok=True)
+            os.chmod(_SHM, 0o700)
+            st = os.stat(_SHM, follow_symlinks=False)
+            if os.path.islink(_SHM) or (st.st_mode & 0o077) or st.st_uid != os.getuid():
+                raise RuntimeError('평문 작업 파일을 둘 메모리 fd 를 만들 수 없어요')
+            self.fd, p = tempfile.mkstemp(dir=_SHM)
+            os.unlink(p)  # 이름 없는 fd 만 남김(memfd 와 같게)
+        self._n = 0
+
+    @property
+    def path(self) -> str:      # 자식 프로세스(pass_fds) 안에서 같은 번호
+        return f"/proc/self/fd/{self.fd}"
+
+    def write(self, b):
+        mv = memoryview(b)
+        if self.limit is not None and self._n + len(mv) > self.limit:
+            raise ValueError("크기 상한을 넘었어요")
+        self._n += len(mv)
+        while mv:
+            n = os.write(self.fd, mv)
+            mv = mv[n:]
+
+    def size(self) -> int:
+        return os.fstat(self.fd).st_size
+
+    def reader(self):
+        f = os.fdopen(os.dup(self.fd), "rb")
+        f.seek(0)
+        return f
+
+    def head(self, n: int = 64) -> bytes:
+        return os.pread(self.fd, n, 0)
+
+    def read_all(self) -> bytes:
+        with self.reader() as f:
+            return f.read()
+
+    def close(self):
+        if getattr(self, "fd", None) is not None:
+            try:
+                os.ftruncate(self.fd, 0)
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def decrypt_fd_to_mem(fd: int, key, owner=lfme.DEFAULT_OWNER, asset=lfme.DEFAULT_ASSET) -> MemFile:
+    m = MemFile()
+    try:
+        lfme.unseal_file_to(fd, m, key, owner, asset)
+        return m
+    except BaseException:
+        m.close()
+        raise
+
+
+# ---------- 암호화 저장 ----------
+def write_encrypted(dfd: int, name: str, src, size: int, key, owner=lfme.DEFAULT_OWNER, asset=lfme.DEFAULT_ASSET) -> str:
+    """dfd 폴더에 암호문을 임시(0600)→fsync→link(덮어쓰기 없음). 이름이 있으면 _1, _2 … → 최종 이름."""
+    tmp = TMP_PREFIX + secrets.token_hex(8)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for x in lfme.seal_iter(src, size, key, owner, asset):
+                f.write(x)
+            f.flush()
+            os.fsync(f.fileno())
+        stem, dot, ext = name.partition(".")
+        for i in range(10000):
+            final = name if i == 0 else f"{stem}_{i}{dot}{ext}"
+            try:
+                os.link(tmp, final, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise RuntimeError("같은 이름 파일이 너무 많아요")
+        os.unlink(tmp, dir_fd=dfd)
+        return final
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+
+
+def store_upload(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep") -> str:
+    """메모리 평문 → input/encrypted/<kind>/<이름>.lfme. 반환 = encrypted 기준 상대 경로."""
+    if kind not in KINDS:
+        raise ValueError("사진·영상만 받아요")
+    n = safe_name(name)
+    if name_mode == "random":
+        n = secrets.token_hex(8) + ("." + inner_ext(n) if inner_ext(n) else "")
+    efd = open_enc_dir("input", create=True)
+    try:
+        dfd = _walk_dirs(efd, [kind], create=True)
+    finally:
+        os.close(efd)
+    try:
+        with mem.reader() as src:
+            final = write_encrypted(dfd, n + ".lfme", src, mem.size(), key)
+    finally:
+        os.close(dfd)
+    return f"{kind}/{final}"
+
+
+# ---------- 업로드 임시 보관(메모리) ----------
+class Stage:
+    """업로드 노드가 받은 평문(memfd)을 암호화 노드가 가져갈 때까지 잠시 보관. TTL·총량 상한."""
+
+    def __init__(self):
+        self._d: dict[str, tuple] = {}
+        self._lock = threading.Lock()
+
+    def total(self) -> int:
+        with self._lock:
+            return sum(v[3] for v in self._d.values())
+
+    def sweep(self, now: float | None = None):
+        now = time.time() if now is None else now
+        with self._lock:
+            old = [t for t, v in self._d.items() if now - v[4] > STAGE_TTL]
+            gone = [self._d.pop(t) for t in old]
+        for v in gone:
+            v[0].close()
+
+    def reserve_ok(self, n: int) -> bool:
+        return self.total() + n <= STAGE_MAX
+
+    def put(self, mem: MemFile, name: str, kind: str) -> str:
+        t = secrets.token_urlsafe(16)
+        with self._lock:
+            self._d[t] = (mem, name, kind, mem.size(), time.time())
+        return t
+
+    def take(self, token: str):
+        with self._lock:
+            v = self._d.pop(token, None)
+        return v
+
+    def peek(self, token: str):
+        with self._lock:
+            return self._d.get(token)
+
+    def clear(self):
+        with self._lock:
+            vs = list(self._d.values())
+            self._d.clear()
+        for v in vs:
+            v[0].close()
+
+
+STAGE = Stage()
+
+
+# ---------- 시작 정리 ----------
+def purge_temp_encrypted() -> int:
+    """temp/encrypted 아래 .lfme 와 임시 파일을 지운다(미리보기용). 평문 경로는 만들지 않는다."""
+    n = 0
+    try:
+        base = os.path.join(root_of("temp"), SUB)
+    except Exception:
+        return 0
+    if not os.path.isdir(base) or os.path.islink(base):
+        return 0
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if not (fn.endswith(".lfme") or fn.startswith(TMP_PREFIX)):
+                continue
+            try:
+                os.unlink(os.path.join(dirpath, fn))
+                n += 1
+            except OSError:
+                pass
+    return n
+
+
+def startup_cleanup():
+    """예전 실행이 남긴 /dev/shm 임시 폴더, encrypted 안의 중단된 암호문 임시 파일(.lfme-tmp-*) 정리."""
+    try:
+        purge_temp_encrypted()
+    except Exception:
+        pass
+    try:
+        if os.path.isdir(_SHM) and not os.path.islink(_SHM):
+            shutil.rmtree(_SHM, ignore_errors=True)
+    except OSError:
+        pass
+    for kind in ("input", "output", "temp"):
+        base = os.path.join(root_of(kind), SUB)
+        for d in (base, os.path.join(base, "image"), os.path.join(base, "video")):
+            if os.path.isdir(d) and not os.path.islink(d):
+                for n in os.listdir(d):
+                    if n.startswith(TMP_PREFIX):
+                        try:
+                            os.unlink(os.path.join(d, n))
+                        except OSError:
+                            pass
+
+
+def ensure_dirs():
+    for kind, subs in (("input", KINDS), ("output", ()), ("temp", ())):
+        try:
+            efd = open_enc_dir(kind, create=True)
+            try:
+                for s in subs:
+                    os.close(_walk_dirs(efd, [s], create=True))
+            finally:
+                os.close(efd)
+        except (OSError, ValueError):
+            pass

@@ -1,0 +1,48 @@
+{
+ "1": {
+  "class_type": "LFMELoadEncryptedPhoto",
+  "inputs": {
+   "file": "image/photo.png.lfme",
+   "key_id": "default",
+   "source": "input"
+  }
+ },
+ "2": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "1",
+    0
+   ],
+   "filename_prefix": "compat/photo-lfme"
+  }
+ },
+ "3": {
+  "class_type": "MaskToImage",
+  "inputs": {
+   "mask": [
+    "1",
+    1
+   ]
+  }
+ },
+ "4": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "3",
+    0
+   ],
+   "filename_prefix": "compat/photo-mask-lfme"
+  }
+ },
+ "5": {
+  "class_type": "PreviewImage",
+  "inputs": {
+   "images": [
+    "1",
+    0
+   ]
+  }
+ }
+}

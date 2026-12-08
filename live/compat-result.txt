@@ -1,0 +1,42 @@
+PASS 라우트: 암호화 업로드(store)  ({"ok": [{"type": "input", "file": "video/clip.mp4.lfme", "kind": "video", "size": 311448}, {"type": "input", "file": "image/photo.png.lfme", "kind": "image", "size": 863627}, {"type": "input", "file":)
+PASS 업로드 위치: image/·video/  ({'clip.mp4': 'video/clip.mp4.lfme', 'photo.png': 'image/photo.png.lfme', 'alpha.png': 'image/alpha.png.lfme', 'photo2.jpg': 'image/photo2.jpg.lfme'})
+PASS 암호문 파일 0600: video/clip.mp4.lfme
+PASS 암호문 파일 0600: image/photo.png.lfme
+PASS 암호문 파일 0600: image/alpha.png.lfme
+PASS 암호문 파일 0600: image/photo2.jpg.lfme
+PASS 라우트: 목록  ({'input': [{'type': 'input', 'file': 'image/alpha.png.lfme', 'size': 1001216, 'mtime': 1796491355, 'kind': 'image'}, {'type': 'input', 'file': 'image/photo.png.lfme', 'size': 863891, 'mtime': 17964913)
+PASS 라우트: no-store
+PASS 라우트: 썸네일  (image/jpeg 31493B)
+PASS 라우트: 영상 썸네일  (image/jpeg 5857B)
+PASS 라우트: 평문 다운로드 = 원본
+PASS 라우트: Range  (206)
+PASS 라우트: 경로 탈출 거부  (400)
+PASS 라우트: 다른 출처 거부(GET)  (403)
+PASS 라우트: X-LFME 없는 POST 거부  (403)
+PASS 라우트: 여러 파일 복호화 zip 스트림  (200)
+PASS VIDEO save: LoadVideo vs LFME 영상 프레임 동일  (('34808fc67f2b41ed', 72) vs ('34808fc67f2b41ed', 72), 파일 바이트 동일=False)
+PASS VIDEO save: 오디오 프레임 동일  (('73fef233910fad99', 130) vs ('73fef233910fad99', 130))
+PASS VIDEO components: LoadVideo vs LFME 영상 프레임 동일  (('be09ce59a454e71b', 72) vs ('be09ce59a454e71b', 72), 파일 바이트 동일=False)
+PASS VIDEO components: 오디오 프레임 동일  (('850f0664b71d28f5', 130) vs ('850f0664b71d28f5', 130))
+PASS IMAGE 프레임: GetVideoComponents(LoadVideo) vs LFME images  (최대 픽셀차=0/255, 평균=0.000 (decoder=auto: 코어 디코더))
+PASS IMAGE photo.png: LoadImage vs LFME 픽셀 동일  (('1c1ba3cd4aabee8b', (640, 480)) vs ('1c1ba3cd4aabee8b', (640, 480)))
+PASS MASK photo.png: LoadImage vs LFME  (동일 (64, 64) vs (64, 64))
+PASS IMAGE alpha.png: LoadImage vs LFME 픽셀 동일  (('1c1ba3cd4aabee8b', (640, 480)) vs ('1c1ba3cd4aabee8b', (640, 480)))
+PASS MASK alpha.png: LoadImage vs LFME  (동일 (640, 480) vs (640, 480))
+PASS IMAGE photo2.jpg: LoadImage vs LFME 픽셀 동일  (('1ce702da5249c89f', (640, 480)) vs ('1ce702da5249c89f', (640, 480)))
+PASS MASK photo2.jpg: LoadImage vs LFME  (동일 (64, 64) vs (64, 64))
+PASS LFME 전용 워크플로: 새 평문 파일 없음  (새 파일 ['output/encrypted/rt_00001.mp4.lfme', 'output/encrypted/rtphoto_00001.png.lfme'])
+PASS Save 노드 UI 미리보기 항목(ui.lfme)  ([{"type": "output", "file": "rt_00001.mp4.lfme", "kind": "video"}, {"type": "output", "file": "rtphoto_00001.png.lfme", "kind": "image"}])
+PASS Save Video Encrypted(VIDEO 입력) 결과 = 원본 프레임(스트림 복사)  (('34808fc67f2b41ed', 72) vs ('34808fc67f2b41ed', 72))
+PASS source=output VIDEO → SaveVideo 프레임 동일
+batch inputs: {"source": "output", "kind": "image", "pattern": "*", "key_id": "default", "max_files": 64, "files": "", "frame_load_cap": 0, "export_manifest": false, "owner": "comfyui", "asset": "media"}
+PASS 배치 로드 → 코어 PreviewImage
+PASS VIDEO → Save Video Encrypted format=mp4  (f-mp4_00001.mp4.lfme codec=h264 frames=72)
+PASS VIDEO → Save Video Encrypted format=mp4-h265  (f-mp4-h265_00001.mp4.lfme codec=hevc frames=72)
+PASS VIDEO → Save Video Encrypted format=webm  (f-webm_00001.webm.lfme codec=vp9 frames=72)
+PASS VIDEO → Save Video Encrypted format=mov  (f-mov_00001.mov.lfme codec=h264 frames=72)
+PASS VIDEO → Save Video Encrypted format=gif  (f-gif_00001.gif.lfme codec=gif frames=72)
+PASS VIDEO → Save Video Encrypted format=webp  (f-webp_00001.webp.lfme codec=webp(PIL) frames=72)
+PASS 라우트: 삭제  ({'ok': [{'type': 'input', 'file': 'image/alpha.png.lfme'}], 'errors': []})
+
+== 39/39 PASS

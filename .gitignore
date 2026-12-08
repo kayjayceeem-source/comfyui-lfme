@@ -1,0 +1,7 @@
+tvenv/
+logs/
+fixtures/
+notes/
+*.zip
+__pycache__/
+*.pyc

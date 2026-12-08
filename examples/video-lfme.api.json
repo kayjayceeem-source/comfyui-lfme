@@ -1,0 +1,60 @@
+{
+ "1": {
+  "class_type": "LFMELoadEncryptedVideo",
+  "inputs": {
+   "file": "video/clip.mp4.lfme",
+   "key_id": "default",
+   "frame_load_cap": 0,
+   "skip_first_frames": 0,
+   "source": "input",
+   "decode_frames": false
+  }
+ },
+ "2": {
+  "class_type": "GetVideoComponents",
+  "inputs": {
+   "video": [
+    "1",
+    4
+   ]
+  }
+ },
+ "3": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "images": [
+    "2",
+    0
+   ],
+   "audio": [
+    "2",
+    1
+   ],
+   "fps": [
+    "2",
+    2
+   ]
+  }
+ },
+ "4": {
+  "class_type": "SaveVideo",
+  "inputs": {
+   "video": [
+    "3",
+    0
+   ],
+   "filename_prefix": "compat/components-lfme",
+   "format": "mp4",
+   "format.codec": "auto"
+  }
+ },
+ "5": {
+  "class_type": "PreviewImage",
+  "inputs": {
+   "images": [
+    "2",
+    0
+   ]
+  }
+ }
+}

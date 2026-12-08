@@ -289,6 +289,11 @@ def delete_enc_file(kind: str, rel) -> None:
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("일반 파일이 아니에요")
         os.unlink(leaf, dir_fd=dfd)
+        from . import dedup
+        try:
+            dedup.forget(kind, rel)
+        except Exception:
+            pass
     except FileNotFoundError:
         raise ValueError(f"파일이 없어요: {rel}") from None
     finally:
@@ -505,13 +510,39 @@ def write_encrypted(dfd: int, name: str, src, size: int, key, owner=lfme.DEFAULT
         raise
 
 
-def store_upload(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep") -> str:
+def store_upload(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep"):
     """메모리 평문 → input/encrypted/<kind>/<이름>.lfme. 반환 = encrypted 기준 상대 경로."""
     if kind not in KINDS:
         raise ValueError("사진·영상만 받아요")
     n = safe_name(name)
     if name_mode == "random":
         n = secrets.token_hex(8) + ("." + inner_ext(n) if inner_ext(n) else "")
+    from . import dedup
+    rel = _store_new(mem, n, kind, key)
+    try:
+        dedup.record("input", rel, dedup.hmac_mem(dedup.dedup_key(key), mem), mem.size())
+    except Exception:
+        pass                               # 색인 문제로 업로드를 막지 않음
+    return rel
+
+
+def store_upload_dedup(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep") -> tuple:
+    """웹 업로드: 저장 전에 같은 내용을 확인. 이미 있으면 저장하지 않고 (기존 파일, 같은 내용 목록), 없으면 (새 경로, [])."""
+    from . import dedup
+    with dedup._LOCK:                      # 확인 → 저장 → 색인 기록을 한 번에(동시에 같은 내용이 두 번 저장되지 않게)
+        try:
+            h = dedup.hmac_mem(dedup.dedup_key(key), mem)
+            dedup.before_upload()
+            same = dedup.find_same(h, mem.size())
+            same.sort(key=lambda x: x["type"] != "input")       # 보관함(input) 쪽을 먼저
+        except Exception:
+            same = []
+        if same and os.environ.get("LFME_DEDUP_UPLOAD", "1").strip().lower() not in ("0", "off", "no", "false"):
+            return same[0]["file"], same
+        return store_upload(mem, name, kind, key, name_mode), []
+
+
+def _store_new(mem: MemFile, n: str, kind: str, key) -> str:
     efd = open_enc_dir("input", create=True)
     try:
         dfd = _walk_dirs(efd, [kind], create=True)

@@ -13,10 +13,6 @@ NFC = "사진 한글😀.png"
 NFD = unicodedata.normalize("NFD", NFC)
 
 
-def png():
-    return (FIX / "photo.png.lfme").read_bytes() and None
-
-
 def _png_bytes(N):
     return N.lfme.unseal((FIX / "photo.png.lfme").read_bytes(), N.load_key("test"))
 
@@ -47,13 +43,13 @@ def test_split_rel_korean_ok_traversal_blocked(N):
 
 
 def test_upload_store_list_load_download_zip_korean(N, R):
-    data = _png_bytes(N)
+    data = _png_bytes(N) + b"korean-name-test"
     async def t(c):
         st, j = await _upload(c, NFD, data)                  # macOS/iOS 식 NFD
         assert st == 200 and j["ok"], j
         rel = j["ok"][0]["file"]
         assert rel == "image/" + NFC + ".lfme", ascii(rel)
-        st, j = await _upload(c, NFC, data)                  # 같은 이름(NFC) → 덮어쓰지 않고 _1
+        st, j = await _upload(c, NFC, data + b"2")           # 같은 이름(NFC), 다른 내용 → 덮어쓰지 않고 _1
         assert j["ok"][0]["file"] == "image/" + NFC[:-4] + "_1.png.lfme"
         lst = await (await c.get("/lfme/list")).json()
         names = [e["file"] for e in lst["input"]]

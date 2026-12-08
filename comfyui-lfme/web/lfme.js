@@ -39,7 +39,10 @@ async function upload(files, mode, statusEl, keyId) {
   const j = await r.json();
   if (r.status === 401 || r.status === 403) throw new Error("잠김");
   if (!r.ok) throw new Error(j.error || r.status);
-  if (statusEl) statusEl.textContent = `완료 ${j.ok.length}개` + (j.errors.length ? `, 실패 ${j.errors.length}개: ${j.errors.map((e) => e.name + " " + e.error).join("; ")}` : "");
+  const dup = j.duplicates || [];
+  if (statusEl) statusEl.textContent = `완료 ${j.ok.length}개`
+    + (dup.length ? `, 이미 있음 ${dup.length}개(새로 저장 안 함): ${dup.map((d) => d.existing.file).join(", ")}` : "")
+    + (j.errors.length ? `, 실패 ${j.errors.length}개: ${j.errors.map((e) => e.name + " " + e.error).join("; ")}` : "");
   return j;
 }
 
@@ -78,6 +81,37 @@ api.addEventListener("lfme.changed", () => refreshAll());
 
 function manifestOf(files) {
   return JSON.stringify({ lfme_manifest: 1, files }, null, 1);
+}
+
+// ---------- 같은 내용 찾기(요청할 때만) ----------
+async function scanDuplicates(lists, status) {
+  status.textContent = "같은 파일 찾는 중…";
+  try {
+    const r = await api.fetchApi("/lfme/duplicates", { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: "{}" });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401 || r.status === 403) throw new Error("잠김");
+    if (!r.ok) throw new Error(j.error || r.status);
+    const box = el("div", { class: "lfme-dups", style: { border: "1px solid var(--border-color)", borderRadius: "4px", padding: "6px", fontSize: "12px" } });
+    if (!j.groups.length) { status.textContent = `같은 내용 없음(파일 ${j.scanned}개 확인)`; lists.querySelector(".lfme-dups")?.remove(); return; }
+    box.append(el("div", { style: { fontWeight: "600", marginBottom: "4px" } }, `같은 내용 묶음 ${j.groups.length}개 (파일 ${j.scanned}개 확인). 남길 것 하나를 빼고 지우세요.`));
+    for (const g of j.groups) {
+      const row = el("div", { style: { margin: "4px 0" } }, el("div", { style: { opacity: 0.7 } }, `${fmtSize(g.size)} × ${g.files.length}개`));
+      g.files.forEach((f, i) => {
+        const line = el("div", { style: { display: "flex", gap: "6px", alignItems: "center" } },
+          el("span", { style: { flex: "1", overflow: "hidden", textOverflow: "ellipsis" } }, `${f.type}/${f.file}` + (i === 0 ? " (가장 먼저)" : "")));
+        if (i > 0) {
+          const b = confirmDeleteButton(f, () => line.remove(), (e) => { status.textContent = "삭제 실패: " + e.message; });
+          b.style.position = "static"; b.textContent = "🗑";
+          line.append(b);
+        }
+        row.append(line);
+      });
+      box.append(row);
+    }
+    lists.querySelector(".lfme-dups")?.remove();
+    lists.prepend(box);
+    status.textContent = `같은 내용 묶음 ${j.groups.length}개`;
+  } catch (e) { status.textContent = "찾기 실패: " + e.message; }
 }
 
 // ---------- 삭제(한 번 더 눌러 확인) ----------
@@ -256,7 +290,13 @@ function hookLoad(nodeType, kind, opts = {}) {
       try {
         const j = await upload([...input.files], "store", status, keyW?.value || "default");
         const ok = (j.ok || []).filter((x) => x.kind === kind || (kind === "video" && x.kind === "image" && /\.(gif|webp)\.lfme$/i.test(x.file || "")));
-        if (!ok.length) {
+        const dup = (j.duplicates || []).filter((d) => d.existing.type === "input");
+        if (!ok.length && dup.length) {
+          if (srcW) srcW.value = "input";
+          await refilter();
+          applyFile(dup[0].existing.file);
+          status.textContent = `이미 있는 파일이에요: ${dup[0].existing.file} (새로 저장 안 함)`;
+        } else if (!ok.length) {
           status.textContent = (j.errors && j.errors.length) ? j.errors.map((e) => e.name + " " + e.error).join("; ") : "이 노드가 받는 형식이 아니에요";
         } else {
           // 코어 /upload/image 를 쓰지 않음. /lfme/upload mode=store → input/encrypted/{image,video}/
@@ -401,6 +441,7 @@ function renderVault(root) {
     button("목록 내보내기", () => { const c = chosen(); if (!c.length) return (status.textContent = "먼저 파일을 고르세요");
       saveBlob(new Blob([manifestOf(c)], { type: "application/json" }), "lfme-manifest.json"); status.textContent = `목록 ${c.length}개 받음(비상 복호화 CLI --manifest 용)`; }),
     delBtn,
+    button("같은 파일 찾기", () => scanDuplicates(lists, status)),
     input);
   const lockBtn = button("🔒 잠그기", async () => {
     try { await api.fetchApi("/lfme/logout", { method: "POST", headers: H }); } catch (e) { /* 무시 */ }

@@ -58,11 +58,11 @@ def test_workflow_nodes_leave_no_plaintext(N):
 
 def test_upload_store_selects_encrypted_and_no_plaintext(N, R):
     """Load 노드 업로드와 같은 경로: /lfme/upload?mode=store, 메모리만, input/encrypted/{image,video}/.lfme."""
-    png, mp4 = plain(N, "photo.png.lfme"), plain(N, "video.mp4.lfme")
+    png, mp4 = plain(N, "photo.png.lfme") + b"verify-upload", plain(N, "video.mp4.lfme") + b"verify-upload"
 
     async def t(c):
         # 세션 없으면 401 (코어 /upload/image 가 아님)
-        r0 = await c.post("/lfme/upload?mode=store", data=__import__("test_v2_routes", fromlist=["_form"])._form([("nologin.png", png)]), headers=H)
+        r0 = await c.post("/lfme/upload?mode=store", data=__import__("test_v2_routes", fromlist=["_form"])._form([("nologin.png", png + b"-nologin")]), headers=H)   # 내용이 같으면 '이미 있음'이 되므로 다르게
         # this client is already logged in by run(); check structure instead
         r = await c.post("/lfme/upload?mode=store", data=__import__("test_v2_routes", fromlist=["_form"])._form([
             ("node-up.png", png), ("node-up.mp4", mp4)]), headers=H)

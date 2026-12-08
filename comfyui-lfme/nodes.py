@@ -1062,6 +1062,15 @@ def _save_sealed(src, size: int, prefix: str, ext: str, key, owner, asset, dest:
         os.close(efd)
     if dest == "output":
         events.changed("output")
+        from . import dedup
+        try:                                   # 같은 내용 찾기 색인(저장 결과도). 실패해도 저장은 그대로.
+            if hasattr(src, "seek"):
+                pos = src.tell(); src.seek(0)
+                h = dedup.hmac_bytes(dedup.dedup_key(key), src.read())
+                src.seek(pos)
+                dedup.record("output", os.path.basename(name), h, size)
+        except Exception:
+            pass
     return f"{OUT_SUB}/{name}"
 
 

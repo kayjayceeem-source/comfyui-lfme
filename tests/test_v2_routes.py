@@ -99,7 +99,7 @@ def _form(files):
 
 
 def test_upload_stage_and_store(N, R, monkeypatch):
-    png, mp4 = plain(N, "photo.png.lfme"), plain(N, "video.mp4.lfme")
+    png, mp4 = plain(N, "photo.png.lfme") + b"up-stage-store", plain(N, "video.mp4.lfme") + b"up-stage-store"   # 같은 내용 찾기와 겹치지 않게
     async def t(c):
         r = await c.post("/lfme/upload?mode=store", data=_form([("a.png", png)]))
         assert r.status == 403                                                 # X-LFME 없음

@@ -291,7 +291,7 @@ async def _upload_body(req, mode, key, name_mode):
         reader = await req.multipart()
     except Exception:
         return _err(400, "multipart 형식이 아니에요")
-    done, errors = [], []
+    done, errors, duplicates = [], [], []
     count = 0
     while True:
         part = await reader.next()
@@ -329,8 +329,11 @@ async def _upload_body(req, mode, key, name_mode):
             else:
                 if not vault.store_fits(n):
                     raise ValueError("보관함 저장 상한(LFME_STORE_MAX_MB)을 넘어요")
-                rel = await asyncio.to_thread(vault.store_upload, mem, name, kind, key, name_mode)
-                done.append({"type": "input", "file": rel, "kind": kind, "size": n})
+                rel, same = await asyncio.to_thread(vault.store_upload_dedup, mem, name, kind, key, name_mode)
+                if same:
+                    duplicates.append({"name": vault.safe_name(name), "existing": same[0], "all": same})
+                else:
+                    done.append({"type": "input", "file": rel, "kind": kind, "size": n})
         except ValueError as e:
             errors.append({"name": vault.safe_name(name), "error": str(e)})
             try:
@@ -340,7 +343,7 @@ async def _upload_body(req, mode, key, name_mode):
         finally:
             if not ok:
                 mem.close()
-    return web.json_response({"ok": done, "errors": errors}, headers=_hdr())
+    return web.json_response({"ok": done, "errors": errors, "duplicates": duplicates}, headers=_hdr())
 
 
 # ---------- zip ----------
@@ -553,6 +556,24 @@ async def _zip_stream(req, items, key):
             _ZIP_SEM.release()
 
 
+async def duplicates_handler(req):
+    """POST /lfme/duplicates: 요청할 때만 같은 내용 묶음을 찾는다(색인에 없거나 바뀐 파일만 복호화해 해시). 폴링 없음."""
+    if not origin_ok(req, True):
+        return _err(403, "다른 출처 요청은 막혀 있어요(X-LFME 헤더 필요)")
+    from . import dedup
+    try:
+        body = await req.json() if req.can_read_body else {}
+    except Exception:
+        body = {}
+    kid = body.get("key_id", "default") if isinstance(body, dict) else "default"
+    try:
+        key = await asyncio.to_thread(vault.load_key, kid)
+        res = await asyncio.to_thread(dedup.scan, key)
+    except RuntimeError as e:
+        return _err(422, str(e))
+    return web.json_response(res, headers=_hdr())
+
+
 async def delete_handler(req):
     if not origin_ok(req, True):
         return _err(403, "다른 출처 요청은 막혀 있어요(X-LFME 헤더 필요)")
@@ -585,6 +606,7 @@ def register(routes) -> None:
     routes.post("/lfme/zip")(zip_handler)
     routes.get("/lfme/zip")(zip_handler)
     routes.post("/lfme/delete")(delete_handler)
+    routes.post("/lfme/duplicates")(duplicates_handler)
 
 
 def make_app() -> web.Application:

@@ -41,3 +41,30 @@ def test_prompt_lfme_graph_needs_session_core_graph_does_not(N, R):
     assert o["/prompt core"] == (200, 1) and o["/api/prompt core"] == (200, 1)
     assert o["bad json"] in (400, 500)            # 미들웨어는 잘못된 JSON 을 막지 않고 넘긴다(가짜 핸들러가 예외)
     assert o["lfme logged in"] == 200
+
+
+def test_host_allowlist_applies_to_all_routes_but_tailnet_and_loopback_work(N, R, monkeypatch):
+    import asyncio
+    monkeypatch.delenv("LFME_ALLOW_HOSTS", raising=False)
+    monkeypatch.delenv("LFME_ALLOW_TSNET", raising=False)
+
+    async def main():
+        out = {}
+        app = _app(R)
+
+        async def core_get(req):
+            return web.Response(text="ok")
+        app.router.add_get("/view", core_get)           # 코어 라우트 흉내
+        async with TestClient(TestServer(app)) as c:
+            for host in ("evil.example:8188", "localhost:8188", "127.0.0.1:8188", "accel-agi.tail17353a.ts.net:8188"):
+                out[host] = (await c.get("/lfme/auth", headers={"Host": host})).status
+                out[host + " prompt"] = (await c.post("/prompt", json=CORE, headers={"Host": host})).status
+                out[host + " view"] = (await c.get("/view", headers={"Host": host})).status
+            monkeypatch.setenv("LFME_ALLOW_TSNET", "0")
+            out["ts off"] = (await c.get("/lfme/auth", headers={"Host": "accel-agi.tail17353a.ts.net:8188"})).status
+        return out
+    o = asyncio.run(main())
+    assert o["evil.example:8188"] == 403 and o["evil.example:8188 prompt"] == 403 and o["evil.example:8188 view"] == 403
+    for h in ("localhost:8188", "127.0.0.1:8188", "accel-agi.tail17353a.ts.net:8188"):
+        assert o[h] == 200 and o[h + " prompt"] == 200 and o[h + " view"] == 200, (h, o)
+    assert o["ts off"] == 403

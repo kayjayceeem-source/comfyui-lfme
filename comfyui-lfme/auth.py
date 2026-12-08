@@ -240,6 +240,10 @@ def host_ok(req) -> bool:
     # bare ipv6 without brackets
     if name.startswith("::") and f"[{name}]" in allowed:
         return True
+    # C-H1b: Tailscale MagicDNS 이름(*.ts.net)은 기본 허용 — tailnet 이름(예: accel-agi.tail17353a.ts.net:8188)으로 계속 접속되게.
+    # LFME_ALLOW_TSNET=0 이면 끔(그러면 LFME_ALLOW_HOSTS 에 적어야 함).
+    if name.endswith(".ts.net") and os.environ.get("LFME_ALLOW_TSNET", "1").strip().lower() not in ("0", "off", "no", "false"):
+        return True
     return False
 
 
@@ -649,6 +653,9 @@ async def _prompt_gate(req):
 @web.middleware
 async def middleware(req, handler):
     path = req.path
+    # C-H1b: Host 허용 목록은 모든 라우트에(DNS rebinding 으로 /prompt·/view 가 열리지 않게)
+    if not host_ok(req):
+        return _err(403, "forbidden")
     # ComfyUI 는 /api 접두를 붙이기도 함
     p = path[4:] if path.startswith("/api/") else path
     if req.method == "POST" and p == "/prompt":

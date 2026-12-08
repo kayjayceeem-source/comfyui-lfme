@@ -11,9 +11,11 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
    - 예전 키가 있으면 '복구 문구' 칸에 24단어를 넣어 같은 키로 되살린다(그때는 문구를 다시 보여 주지 않음).
    - 설정이 끝나면 그 브라우저는 바로 열린 상태가 된다. 이미 키·비밀번호가 다 있으면 설정은 거부된다(409). 비밀번호는 있고 키만 없으면 그 비밀번호를 알아야 키를 만들 수 있다.
    - 설정 요청도 다른 보관함 라우트와 같은 입구 검사(loopback 또는 `LFME_ALLOW_CIDRS`, `LFME_ALLOW_HOSTS`, 같은 출처, `X-LFME` 헤더)를 거친다.
+   - **설정 코드(주인 확인)**: 비밀번호가 아직 없으면(새 설치, 또는 키는 있는데 비밀번호 파일을 지운 경우) ComfyUI 를 켤 때 **1회용 설정 코드**를 만들어 콘솔(`[LFME] 처음 설정 코드: …`)에 찍고 키 폴더의 `setup-code`(0600)에 둔다. '처음 설정' 화면의 설정 코드 칸에 넣어야 설정된다(로그인과 같은 시도 제한). 설정이 끝나면 코드는 지워진다. Tailscale 등 허용 망이나 프록시 뒤의 다른 사람이 먼저 설정하는 것을 막는다.
+   - **설치판(systemd credential 키)인데 비밀번호만 없으면** 웹 설정 화면은 나오지 않고 설정 요청은 409 다. 서버에서 `sudo python3 /opt/comfyui-lfme/tools/lfme_keytool.py set-password` 로 정한다.
 3. **업데이트**: `python3 build_update_zip.py` 가 `release/comfyui-lfme-update-<날짜>-<커밋>.zip` 을 만든다(안에 `comfyui-lfme/` 하나만 — 시험·venv·로그·fixtures·notes·캐시·키 없음). 받는 쪽은 `custom_nodes` 에서 `unzip -o <zip>` → `sudo systemctl restart comfyui`.
    예전 `install-ws.sh` 설치판처럼 `custom_nodes/comfyui-lfme` 가 `/opt/comfyui-lfme` 링크면 `sudo unzip -o <zip> -d /opt`.
-4. **선택(강화)**: `install-ws.sh --isolate`(전용 사용자)·`--no-swap`(스왑 금지)·systemd-creds 로 암호화한 키는 이제 선택 사항이다(아래 '설치 (워크스테이션)'). systemd credential 키가 있으면 그것이 로컬 키보다 우선한다 — 기존 설치판은 업데이트 뒤에도 그대로 동작하고 첫 실행 화면이 나오지 않는다.
+4. **선택(강화)**: `install-ws.sh --isolate`(전용 사용자)·`--no-swap`(스왑 금지)·systemd-creds 로 암호화한 키는 이제 선택 사항이다(아래 '설치 (워크스테이션)'). systemd credential 키가 있으면 그것이 로컬 키보다 우선한다 — 기존 설치판은 업데이트 뒤에도 그대로 동작하고, **비밀번호 파일도 있으면** 첫 실행 화면이 나오지 않는다(비밀번호 파일이 없으면 위 '설치판 … set-password' 안내). 두 키의 지문이 다르면 시작할 때 콘솔에 경고 한 줄을 찍는다.
    - 로컬 키 파일은 같은 계정이면 읽을 수 있고 디스크에 평문 16진수로 있다(systemd-creds 는 TPM/호스트 키로 암호화). 디스크 도난까지 막으려면 전체 디스크 암호화나 install-ws.sh 의 credential 방식을 쓴다.
 
 ### 목록 갱신(폴링 없음)
@@ -129,7 +131,7 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 | POST `/lfme/zip` `{"files":[{type,file}][,"ticket":true]}` | 여러 파일 복호화 zip 스트림. `ticket:true` 면 검사만 하고 `{"url":"/lfme/zip?ticket=…"}`(60초, 1회, 같은 세션) |
 | GET `/lfme/zip?ticket=` | 위 표로 zip 스트림(브라우저 다운로드용). 받는 쪽이 끊으면 서버 작업도 바로 멈춤 |
 | GET `/lfme/auth` | 잠김 여부, 첫 실행 설정 필요 여부(키·비밀번호 있음/없음) |
-| POST `/lfme/setup` `{"password"[,"phrase"]}` | 첫 실행 설정(위 '설치·업데이트'). 새 키면 응답에 복구 문구 한 번 |
+| POST `/lfme/setup` `{"password"[,"phrase"][,"code"]}` | 첫 실행 설정(위 '설치·업데이트'). 비밀번호가 없으면 `code`(설정 코드) 필요. 새 키면 응답에 복구 문구 한 번 |
 | POST `/lfme/delete` `{"files":[…]}` | `.lfme` 삭제 |
 
 - 모두 `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`. `encrypted/` 밖은 거부.
@@ -183,6 +185,12 @@ host 키 방식이면 OS 재설치·디스크 교체 때 credential 도 같이 �
 - 종이에 적어 안전한 곳에 둔다(사진·클라우드 메모 금지). 이 문구 = 키 자체다.
 - `sudo python3 /opt/comfyui-lfme/tools/lfme_keytool.py verify` — 키 지문(fingerprint)과 백업 확인 여부(키·문구는 안 보여줌).
 - `... lfme_keytool.py phrase` — 문구를 다시 보기(터미널에만, root).
+- 로컬 키(첫 실행 설정)의 문구 다시 보기: `python3 <custom_nodes>/comfyui-lfme/tools/lfme_keytool.py phrase --key-dir ~/.config/comfyui-lfme` — `/dev/tty` 에만 표시하고 끝나면 화면을 지운다.
+
+### 로컬 키 폴더 주의
+- **홈 백업에서 키 폴더를 빼세요**: `~/.config/comfyui-lfme`(또는 `LFME_KEY_DIR`). 백업에 키 파일이 같이 들어가면 백업만으로 암호 파일을 풀 수 있다. 예) `tar --exclude='.config/comfyui-lfme' …`, rsync `--exclude=.config/comfyui-lfme`, Time Machine 제외 목록.
+- 키 폴더는 ComfyUI 폴더(base/input/output/temp/user) 안에 둘 수 없다(거부). 이미 있는 키 폴더가 다른 사용자에게 열려 있으면(예: 0755) 조용히 고치지 않고 거부한다 — 키가 노출됐을 수 있으니 폴더를 옮기고 복구 문구로 새 폴더(0700)에 되살리거나 새 키를 만든다.
+- 로컬 키를 systemd-creds 로 옮기기(한 줄, root; systemd 254 이상): `sudo sh -c 'systemd-creds encrypt --with-key=host --name=comfyui-lfme.key - /etc/credstore.encrypted/comfyui-lfme.key < ~/.config/comfyui-lfme/lfme.key && install -d -m 0700 /etc/systemd/system/comfyui.service.d && printf "[Service]\nImportCredential=comfyui-lfme.key:lfme.key\n" > /etc/systemd/system/comfyui.service.d/lfme-cred.conf && systemctl daemon-reload'` → 재시작 뒤 `lfme_keytool.py verify` 지문이 같으면 로컬 키 파일을 지운다(systemd 254–256 은 `ImportCredential=comfyui-lfme.key`).
 - **복구**: `sudo python3 /opt/comfyui-lfme/tools/lfme_keytool.py restore --with-key host` → 24단어를 입력(화면에 안 보임, 4글자 줄임 가능) → 체크섬 확인 → 기존 지문과 다르면 거부(`--force` 로만) → systemd-creds 로 다시 저장(이전 파일은 `.bak-시각`). 그다음 `sudo systemctl restart comfyui`.
 
 ## 비상 복호화 CLI (ComfyUI 없이)

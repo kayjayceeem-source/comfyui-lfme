@@ -303,6 +303,24 @@ else
   sudo rm -f "$DROP/lfme-noswap.conf"
 fi
 
+# D-I1: Host 허용을 이 기계의 tailnet 이름으로 좁힘(기본 *.ts.net 은 다른 tailnet 이름도 허용). tailscale 이 없거나 이름을 못 읽으면 바꾸지 않음.
+TS_DNS=""
+if command -v tailscale >/dev/null 2>&1; then
+  TS_DNS=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin); n = (d.get("Self") or {}).get("DNSName") or ""
+    n = n.rstrip(".").lower()
+    print(n if n.endswith(".ts.net") and all(c.isalnum() or c in ".-" for c in n) else "")
+except Exception:
+    print("")')
+fi
+if [ -n "$TS_DNS" ]; then
+  printf '[Service]\nEnvironment=LFME_ALLOW_HOSTS=%s\nEnvironment=LFME_ALLOW_TSNET=0\n' "$TS_DNS" | sudo tee "$DROP/lfme-hosts.conf" >/dev/null
+  echo "  D-I1: Host 허용 = $TS_DNS (LFME_ALLOW_TSNET=0) → $DROP/lfme-hosts.conf"
+else
+  echo "  D-I1: tailscale MagicDNS 이름을 못 읽어 Host 허용 설정을 바꾸지 않았어요. 필요하면 LFME_ALLOW_HOSTS=<기계>.<tailnet>.ts.net, LFME_ALLOW_TSNET=0 을 직접 넣으세요."
+fi
+
 echo "== 5/8 키 credential 검증(소유자 변경 전)"
 systemctl cat "$UNIT" | grep -E '^(ImportCredential|LoadCredentialEncrypted|LimitCORE|NoNewPrivileges|User)=' | sed 's/^/  /' || true
 sudo systemctl daemon-reload

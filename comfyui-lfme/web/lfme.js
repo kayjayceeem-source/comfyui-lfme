@@ -595,10 +595,59 @@ function phraseCard(phrase, fp, done) {
   return box;
 }
 
+// D-M1(첫 단계, 경고만): LFME 노드의 복호화 출력(IMAGE/VIDEO)이 코어 PreviewImage/SaveImage/SaveVideo… 로 이어지면
+// 평문이 temp/output 에 남고 로그인 없이도 /view 로 받을 수 있다. 실행은 막지 않고 한국어 경고만 보여 준다.
+const LFME_DECODE_NODES = new Set(["LFMELoadEncryptedVideo", "LFMELoadEncryptedPhoto", "LFMELoadVideoGallery",
+  "LFMELoadImageGallery", "LFMELoadEncryptedBatch"]);
+const CORE_PLAIN_OUTPUTS = new Set(["PreviewImage", "SaveImage", "SaveAnimatedWEBP", "SaveAnimatedPNG", "SaveWEBP",
+  "SaveVideo", "SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioFLAC"]);
+
+function lfmeCoreOutputLinks(output) {
+  const hits = [];
+  for (const [id, node] of Object.entries(output || {})) {
+    if (!node || !CORE_PLAIN_OUTPUTS.has(node.class_type)) continue;
+    for (const v of Object.values(node.inputs || {})) {
+      if (!Array.isArray(v) || v.length !== 2) continue;
+      const src = output[String(v[0])];
+      if (src && typeof src.class_type === "string" && LFME_DECODE_NODES.has(src.class_type)) {
+        hits.push({ from: src.class_type, to: node.class_type, id });
+      }
+    }
+  }
+  return hits;
+}
+
+function lfmeWarnCoreOutputs(hits) {
+  const pairs = [...new Set(hits.map((h) => `${h.from} → ${h.to}`))].join(", ");
+  const msg = `LFME 로 푼 이미지가 코어 출력 노드(${pairs})로 가고 있어요. 이 경우 평문이 temp/output 폴더에 남고, ` +
+    "보관함에 로그인하지 않은 사람도 /view 로 받을 수 있어요. LFME Preview/Save 노드(LFMEPreviewImage·LFMESavePhotoEncrypted 등)를 쓰면 암호화된 채로만 저장돼요.";
+  try {
+    const t = app.extensionManager?.toast;
+    if (t?.add) { t.add({ severity: "warn", summary: "LFME 보안 경고", detail: msg, life: 12000 }); return; }
+  } catch (e) { /* 토스트가 없으면 아래로 */ }
+  console.warn("[LFME] " + msg);
+}
+
+function hookQueueWarning() {
+  const orig = app.queuePrompt;
+  if (typeof orig !== "function" || orig.__lfmeWarn) return;
+  const wrapped = async function (...args) {
+    try {
+      const g = await app.graphToPrompt();
+      const hits = lfmeCoreOutputLinks(g && g.output);
+      if (hits.length) lfmeWarnCoreOutputs(hits);
+    } catch (e) { /* 경고 실패가 실행을 막지 않게 */ }
+    return orig.apply(this, args);
+  };
+  wrapped.__lfmeWarn = true;
+  app.queuePrompt = wrapped;
+}
+
 app.registerExtension({
   name: "lfme.vault",
   async setup() {
     const em = app.extensionManager;
+    hookQueueWarning();
     if (em?.registerSidebarTab) {
       em.registerSidebarTab({ id: "lfme-vault", icon: "pi pi-lock", title: "암호화 보관함", tooltip: "암호화 보관함 (LFMEv2)",
         type: "custom", render: (e) => renderVault(e) });
@@ -619,3 +668,5 @@ app.registerExtension({
     }
   },
 });
+
+export { lfmeCoreOutputLinks };

@@ -3,7 +3,7 @@
 
   init     --cred PATH [--with-key auto|tpm2|host] [--mode-file PATH]   새 키 + 복구 문구(24단어)를 터미널에 한 번만 표시
   restore  --cred PATH [--with-key …] [--mode-file PATH]                복구 문구(표준 입력, 화면에 안 보임)로 키를 되살림
-  phrase   --cred PATH                                                  지금 키의 복구 문구를 터미널에 다시 표시(root)
+  phrase   --cred PATH | --key-dir DIR                                  지금 키의 복구 문구를 터미널에 다시 표시(--cred 는 root, --key-dir 는 로컬 키)
   verify   --cred PATH [--mode-file PATH]                               키를 풀어 지문만 비교(키·문구 출력 없음)
   set-password [--file PATH]                                            보관함 탭 비밀번호(해시만 0600/0640). 키·24단어와 무관.
 
@@ -177,8 +177,25 @@ def cmd_restore(a):
     print(f"restored key-mode={mode} fingerprint={fp}. ComfyUI 를 다시 시작하세요(큐가 빈 뒤).")
 
 
+def read_local_key(d: str) -> bytes:
+    """로컬 키 폴더(첫 실행 설정)의 lfme.key. 일반 파일·내 소유·0600 일 때만."""
+    import stat
+    p = os.path.join(d, "lfme.key")
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit("로컬 키가 일반 파일이 아니에요")
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise SystemExit("로컬 키 권한이 넓거나 내 소유가 아니에요(0600, 내 소유여야 함)")
+        raw = os.read(fd, 256)
+    finally:
+        os.close(fd)
+    return lfme.parse_master(raw)
+
+
 def cmd_phrase(a):
-    key = decrypt_from(a.cred)
+    key = read_local_key(a.key_dir) if getattr(a, "key_dir", None) else decrypt_from(a.cred)
     ok = show_phrase(key)
     if a.mode_file and ok:
         d = read_mode(a.mode_file)
@@ -240,6 +257,9 @@ def main(argv=None):
             p.add_argument("--with-key", default="auto", choices=["auto", "tpm2", "host", "tpm2+host"])
         if name == "restore":
             p.add_argument("--force", action="store_true")
+        if name == "phrase":
+            p.add_argument("--key-dir", default=None,
+                           help="로컬 키 폴더(첫 실행 설정이 만든 곳, 예: ~/.config/comfyui-lfme). 문구는 /dev/tty 에만 표시")
         if name == "set-password":
             p.add_argument("--file", default=os.environ.get("LFME_PASSWORD_FILE") or "/var/lib/comfyui-lfme/route-password")
     a = ap.parse_args(argv)

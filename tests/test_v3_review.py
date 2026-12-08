@@ -117,3 +117,9 @@ def test_vl3_wide_key_dir_refused_not_chmod(N, R, fresh):
     assert stat.S_IMODE(fresh.stat().st_mode) == 0o755 and not (fresh / "lfme.key").exists()
 
 
+def test_vl4_keytool_phrase_key_dir(N, tmp_path):
+    tool = os.path.join(os.path.dirname(N.__file__), "tools", "lfme_keytool.py")
+    r = subprocess.run([sys.executable, tool, "phrase", "--help"], capture_output=True, text=True)
+    assert "--key-dir" in r.stdout
+
+

@@ -68,3 +68,63 @@ def test_host_allowlist_applies_to_all_routes_but_tailnet_and_loopback_work(N, R
     for h in ("localhost:8188", "127.0.0.1:8188", "accel-agi.tail17353a.ts.net:8188"):
         assert o[h] == 200 and o[h + " prompt"] == 200 and o[h + " view"] == 200, (h, o)
     assert o["ts off"] == 403
+
+
+def _lfme_dup_body():
+    # 중복 "prompt" 키: 앞의 것에 LFME 노드, 뒤의 것은 코어만. 파서가 앞의 것을 쓰면 LFME 가 실행된다.
+    return (b'{"prompt": {"1": {"class_type": "LFMELoadEncryptedPhoto", "inputs": {}}}, '
+            b'"prompt": {"1": {"class_type": "PreviewImage", "inputs": {}}}}')
+
+
+def test_prompt_duplicate_prompt_key_with_lfme_in_raw_is_rejected(N, R):
+    import asyncio
+
+    async def main():
+        out = {}
+        async with TestClient(TestServer(_app(R))) as c:
+            h = {"Content-Type": "application/json"}
+            out["dup"] = (await c.post("/prompt", data=_lfme_dup_body(), headers=h)).status
+            # 중복 노드 키: 노드 안에 class_type 이 두 번
+            dup2 = (b'{"prompt": {"1": {"class_type": "LFMELoadEncryptedPhoto", "class_type": "PreviewImage", "inputs": {}}}}')
+            out["dup node"] = (await c.post("/prompt", data=dup2, headers=h)).status
+            # \\u 이스케이프된 LFME + 중복 키
+            esc = (b'{"prompt": {"1": {"class_type": "\\u004cFMELoadEncryptedPhoto", "inputs": {}}}, "prompt": {}}')
+            out["escaped"] = (await c.post("/prompt", data=esc, headers=h)).status
+            # 중복 키지만 LFME 가 전혀 없으면 그대로 통과
+            ok = b'{"prompt": {"1": {"class_type": "PreviewImage"}}, "prompt": {"2": {"class_type": "PreviewImage"}}}'
+            out["dup core"] = (await c.post("/prompt", data=ok, headers=h)).status
+            # 다른 인코딩(utf-16) + 중복 키
+            u16 = _lfme_dup_body().decode().encode("utf-16")
+            out["utf16"] = (await c.post("/prompt", data=u16, headers={"Content-Type": "application/json; charset=utf-16"})).status
+            # 정상 코어 그래프는 그대로
+            out["core"] = (await c.post("/prompt", json=CORE)).status
+        return out
+    o = asyncio.run(main())
+    assert o["dup"] == 401, o
+    assert o["dup node"] == 401, o
+    assert o["escaped"] == 401, o
+    assert o["utf16"] == 401, o
+    assert o["dup core"] == 200, o
+    assert o["core"] == 200, o
+
+
+def test_prompt_body_over_limit_is_413_before_reading(N, R, monkeypatch):
+    import asyncio
+    monkeypatch.setenv("LFME_PROMPT_SCAN_MAX_MB", "1")
+    big = b'{"prompt": {"1": {"class_type": "PreviewImage", "inputs": {"x": "' + b"a" * (2 << 20) + b'"}}}}'
+
+    async def chunks():
+        for i in range(0, len(big), 65536):
+            yield big[i:i + 65536]
+
+    async def main():
+        out = {}
+        async with TestClient(TestServer(_app(R))) as c:
+            h = {"Content-Type": "application/json"}
+            out["cl"] = (await c.post("/prompt", data=big, headers=h)).status               # Content-Length 있음
+            out["chunked"] = (await c.post("/prompt", data=chunks(), headers=h)).status      # 청크 전송
+            out["small"] = (await c.post("/prompt", json=CORE)).status
+            out["api"] = (await c.post("/api/prompt", data=big, headers=h)).status
+        return out
+    o = asyncio.run(main())
+    assert o == {"cl": 413, "chunked": 413, "small": 200, "api": 413}, o

@@ -621,32 +621,111 @@ def graph_has_lfme(graph) -> bool:
     return False
 
 
-async def _prompt_gate(req):
-    """C-H1: POST /prompt 본문의 그래프에 LFME 노드가 있으면 peer + 보관함 세션을 요구(X-LFME 는 요구하지 않음 — ComfyUI 프런트는 안 보냄)."""
+class _TooLarge(Exception):
+    pass
+
+
+async def _read_capped(req, limit: int) -> bytes:
+    """본문을 limit 바이트까지만 읽는다(넘는 순간 중단 → _TooLarge). 읽은 것은 aiohttp 캐시(req._read_bytes)에 넣어 뒤 핸들러가 같은 바이트를 본다.
+    Content-Length 가 있으면 읽기 전에 먼저 본다(청크 전송은 오는 대로 센다)."""
     cl = req.content_length
-    if cl is not None and cl > PROMPT_BODY_MAX:
-        return None                                   # 너무 큰 본문은 읽지 않고 ComfyUI 에 맡김(아래 한계 참고)
+    if cl is not None and cl > limit:
+        raise _TooLarge
+    if req._read_bytes is not None:
+        if len(req._read_bytes) > limit:
+            raise _TooLarge
+        return req._read_bytes
+    body = bytearray()
+    while True:
+        chunk = await req.content.readany()
+        body.extend(chunk)
+        if len(body) > limit:
+            raise _TooLarge
+        if not chunk:
+            break
+    req._read_bytes = bytes(body)
+    return req._read_bytes
+
+
+def _dup_hook_factory(flag: dict):
+    def hook(pairs):
+        d = {}
+        for k, v in pairs:
+            if k in d:
+                flag["dup"] = True
+            d[k] = v
+        return d
+    return hook
+
+
+def _raw_mentions_lfme(raw: bytes, charset: str | None) -> bool:
+    """원문 바이트(와 ComfyUI 가 쓰는 charset 으로 푼 글)에 LFME 노드 이름이나 'LFME' 가 보이나. JSON 의 uXXXX 이스케이프·UTF-16 도 본다."""
+    names = set(_lfme_node_names()) | {"LFME"}
+    blobs = [raw]
+    for enc in {charset or "utf-8", "utf-8", "utf-16-le", "utf-16-be"}:
+        try:
+            blobs.append(raw.decode(enc, "ignore").encode("utf-8", "ignore"))
+        except (LookupError, UnicodeError):
+            pass
+    for b in blobs:
+        # \uXXXX 이스케이프를 글자로 되돌린 형태도 검사
+        try:
+            un = re.sub(rb"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)).encode("utf-8", "ignore"), b)
+        except Exception:
+            un = b
+        for cand in (b, un):
+            for n in names:
+                if n.encode() in cand:
+                    return True
+    return False
+
+
+def _locked_response():
+    return web.json_response(
+        {"error": {"type": "lfme_vault_locked",
+                   "message": "LFME 노드가 들어 있는 워크플로예요. 왼쪽 사이드바의 '암호화 보관함'에서 먼저 로그인한 뒤 다시 실행하세요.",
+                   "details": ""},
+         "node_errors": {}},
+        status=401, headers=dict(NO_STORE))
+
+
+async def _prompt_gate(req):
+    """C-H1: POST /prompt 본문의 그래프에 LFME 노드가 있으면 peer + 보관함 세션을 요구(X-LFME 는 요구하지 않음 — ComfyUI 프런트는 안 보냄).
+    상한(LFME_PROMPT_SCAN_MAX_MB)을 넘는 본문은 413(닫힌 실패). 우리 해석과 ComfyUI 해석이 다를 수 있는 본문(중복 키·다른 인코딩)은
+    원문 어디에든 LFME 이름이 보이면 LFME 그래프로 본다."""
+    limit = int(os.environ.get("LFME_PROMPT_SCAN_MAX_MB", "64")) << 20
     try:
-        raw = await req.read()                        # aiohttp 가 캐시 → 뒤 핸들러도 req.json() 가능
+        raw = await _read_capped(req, limit)
+    except _TooLarge:
+        return _err(413, f"/prompt 본문이 상한({limit >> 20} MiB)을 넘어요")
     except Exception:
         return None
-    if len(raw) > PROMPT_BODY_MAX:
-        return None
+    charset = None
     try:
-        data = json.loads(raw)
+        charset = req.charset
     except Exception:
-        return None                                   # 잘못된 JSON 은 ComfyUI 가 처리
-    if not isinstance(data, dict) or not graph_has_lfme(data.get("prompt")):
+        pass
+    suspicious = bool(charset and charset.lower().replace("_", "-") not in ("utf-8", "utf8"))
+    flag: dict = {}
+    data = None
+    try:
+        text = raw.decode(charset or "utf-8")          # aiohttp Request.json() 과 같은 방식(charset 또는 utf-8)
+        data = json.loads(text, object_pairs_hook=_dup_hook_factory(flag))
+    except Exception:
+        suspicious = True                              # 해석 불가 → ComfyUI 도 실패하겠지만 원문 검사로 닫힌 실패
+    if flag.get("dup"):
+        suspicious = True                              # 중복 키: 파서마다 먼저/나중 값이 다를 수 있음
+    has = isinstance(data, dict) and graph_has_lfme(data.get("prompt"))
+    if not has and suspicious:
+        has = _raw_mentions_lfme(raw, charset)
+    if not has and isinstance(data, dict) and "prompt" not in data:
+        has = _raw_mentions_lfme(raw, charset)         # prompt 키가 없으면(다른 형식) 원문으로 확인
+    if not has:
         return None
     if not peer_ok(req):
         return _err(403, "forbidden")
     if not session_ok(req):
-        return web.json_response(
-            {"error": {"type": "lfme_vault_locked",
-                       "message": "LFME 노드가 들어 있는 워크플로예요. 왼쪽 사이드바의 '암호화 보관함'에서 먼저 로그인한 뒤 다시 실행하세요.",
-                       "details": ""},
-             "node_errors": {}},
-            status=401, headers=dict(NO_STORE))
+        return _locked_response()
     return None
 
 

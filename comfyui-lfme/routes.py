@@ -533,15 +533,14 @@ async def _zip_stream(req, items, key):
     err: list = []
     stop = threading.Event()
     th = threading.Thread(target=_zip_worker, args=(items, key, q, err, stop), daemon=True)
-    # W-I6: 응답(200)을 시작하기 전에 목록의 파일이 모두 열리는지 확인(표를 받은 뒤 지운 파일 등) → 끊긴 다운로드 대신 410 + 안내
     try:
-        for t, f, _m in items:
-            os.close(await asyncio.to_thread(vault.open_enc_file, t, f))
-    except (ValueError, OSError) as e:
-        if got:
-            _ZIP_SEM.release()
-        return _err(410, "zip 에 넣을 파일이 그사이 없어졌어요(삭제됨). 목록을 새로 고치고 다시 고르세요")
-    try:
+        # W-I6: 응답(200)을 시작하기 전에 목록의 파일이 모두 열리는지 확인(표를 받은 뒤 지운 파일 등) → 끊긴 다운로드 대신 410 + 안내
+        # X-L1: 이 확인도 세마포어를 돌려주는 finally 가 있는 try 안에서 한다(확인 중 받는 쪽이 끊겨도 자리가 새지 않게).
+        try:
+            for t, f, _m in items:
+                os.close(await asyncio.to_thread(vault.open_enc_file, t, f))
+        except (ValueError, OSError) as e:
+            return _err(410, "zip 에 넣을 파일이 그사이 없어졌어요(삭제됨). 목록을 새로 고치고 다시 고르세요")
         resp = web.StreamResponse(status=200, headers=_hdr(**{
             "Content-Type": "application/zip",
             "Content-Disposition": f'attachment; filename="lfme-{time.strftime("%Y%m%d-%H%M%S")}.zip"'}))

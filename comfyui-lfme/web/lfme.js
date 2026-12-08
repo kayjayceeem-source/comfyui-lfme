@@ -49,14 +49,32 @@ function saveBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
 
+// zip: 서버가 검사하고 1회용 표(60초)를 주면, 브라우저 다운로드가 GET 으로 바로 받아 디스크에 흘려 씀.
+// (예전: fetch 가 zip 전체를 탭 메모리에 받은 뒤에야 저장이 시작됨)
 async function downloadZip(files, statusEl) {
-  if (statusEl) statusEl.textContent = `zip 만드는 중… ${files.length}개`;
+  if (statusEl) statusEl.textContent = `zip 준비 중… ${files.length}개`;
   const r = await api.fetchApi("/lfme/zip", { method: "POST", headers: { ...H, "Content-Type": "application/json" },
-    body: JSON.stringify({ files }) });
-  if (!r.ok) throw new Error((await r.json()).error || r.status);
-  saveBlob(await r.blob(), (r.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "lfme.zip");
-  if (statusEl) statusEl.textContent = "zip 받음";
+    body: JSON.stringify({ files, ticket: true }) });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 || r.status === 403) throw new Error("잠김");
+  if (!r.ok) throw new Error(j.error || r.status);
+  const a = el("a", { href: api.apiURL(j.url), download: "" });
+  document.body.append(a); a.click(); a.remove();
+  if (statusEl) statusEl.textContent = `zip 받는 중(브라우저 다운로드): ${j.files}개, ${fmtSize(j.bytes)}`;
 }
+
+// ---------- 목록 갱신 알림(폴링 없음) ----------
+// 서버 웹소켓 'lfme.changed'(업로드·저장·삭제), 보관함 열기/잠그기, 다른 탭(BroadcastChannel) 때만 다시 부른다.
+const LISTENERS = new Set();          // 열린 Load 노드·보관함 탭의 다시 부르기 함수
+let _refreshTimer = null;
+function refreshAll() {               // 한꺼번에 여러 번 와도(사진 20장 저장 등) 한 번만
+  if (_refreshTimer) return;
+  _refreshTimer = setTimeout(() => { _refreshTimer = null; for (const fn of LISTENERS) fn(); }, 150);
+}
+const BC = typeof BroadcastChannel === "function" ? new BroadcastChannel("lfme") : null;
+function authChanged() { refreshAll(); BC?.postMessage("auth"); }
+if (BC) BC.onmessage = () => refreshAll();
+api.addEventListener("lfme.changed", () => refreshAll());
 
 function manifestOf(files) {
   return JSON.stringify({ lfme_manifest: 1, files }, null, 1);
@@ -185,12 +203,15 @@ function hookLoad(nodeType, kind, opts = {}) {
             fillThumb(img, e.type || src, e.file, isVideo(e.file) ? badge : null);
           }
         }
+        if (locked) status.textContent = "";
         locked = false;
       } catch (err) {
         if (err.message === "잠김") { locked = true; status.textContent = "잠김 — 보관함 탭에서 비밀번호로 여세요"; }
       }
       update();
     };
+    node._lfmeRefilter = refilter;
+    LISTENERS.add(refilter);
 
     input.addEventListener("change", async () => {
       if (!input.files.length) return;
@@ -202,8 +223,7 @@ function hookLoad(nodeType, kind, opts = {}) {
         } else {
           // 코어 /upload/image 를 쓰지 않음. /lfme/upload mode=store → input/encrypted/{image,video}/
           if (srcW) srcW.value = "input";
-          app.refreshComboInNodes?.();
-          await refilter();
+          await refilter();               // 다른 노드·보관함은 서버 알림(lfme.changed)으로 갱신
           applyFile(ok[0].file);
           status.textContent = `암호화해 저장: ${ok[0].file}`;
         }
@@ -227,6 +247,11 @@ function hookLoad(nodeType, kind, opts = {}) {
     setTimeout(refilter, 50);
     return r;
   };
+  const rm = nodeType.prototype.onRemoved;
+  nodeType.prototype.onRemoved = function () { if (this._lfmeRefilter) LISTENERS.delete(this._lfmeRefilter); return rm?.apply(this, arguments); };
+  // R(노드 정의 새로고침): 코어가 콤보를 object_info 값으로 덮은 뒤 우리 목록(종류·source 별)과 갤러리를 다시 그림
+  const rc = nodeType.prototype.refreshComboInNode;
+  nodeType.prototype.refreshComboInNode = function () { const x = rc?.apply(this, arguments); this._lfmeRefilter?.(); return x; };
 }
 
 function widget(node, name) { return node.widgets?.find((w) => w.name === name); }
@@ -292,7 +317,7 @@ function hookEncrypt(nodeType) {
       const w = widget(n, "staged");
       try { const t = JSON.parse(w.value || "[]"); if (t.length && t.every((x) => used.has(x))) w.value = "[]"; } catch (e) {}
     }
-    app.refreshComboInNodes?.();
+    // 목록 갱신은 서버 알림(lfme.changed)이 함. 예전처럼 전체 노드 정의(object_info)를 다시 받지 않음.
   };
 }
 
@@ -307,7 +332,7 @@ function renderVault(root) {
   const chosen = () => [...sel.values()];
   input.addEventListener("change", async () => {
     if (!input.files.length) return;
-    try { await upload([...input.files], "store", status); await load(); app.refreshComboInNodes?.(); }
+    try { await upload([...input.files], "store", status); await load(); }
     catch (e) { if (e.message === "잠김") showLogin("잠김"); else status.textContent = "업로드 실패: " + e.message; }
     input.value = "";
   });
@@ -322,11 +347,11 @@ function renderVault(root) {
       if (!confirm(`암호 파일 ${c.length}개를 지울까요? 되돌릴 수 없어요.`)) return;
       const r = await api.fetchApi("/lfme/delete", { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ files: c }) });
       const j = await r.json(); status.textContent = r.ok ? `삭제 ${j.ok.length}개` + (j.errors.length ? `, 실패 ${j.errors.length}개` : "") : "삭제 실패: " + j.error;
-      await load(); app.refreshComboInNodes?.(); }),
+      await load(); }),
     input);
   const lockBtn = button("🔒 잠그기", async () => {
     try { await api.fetchApi("/lfme/logout", { method: "POST", headers: H }); } catch (e) { /* 무시 */ }
-    data = null; lists.replaceChildren(); sel.clear(); showLogin("잠겼어요");
+    data = null; lists.replaceChildren(); sel.clear(); showLogin("잠겼어요"); authChanged();
   });
   const pw = el("input", { type: "password", autocomplete: "current-password", placeholder: "보관함 비밀번호",
     style: { width: "100%", boxSizing: "border-box", padding: "4px 6px", background: "var(--comfy-input-bg)", color: "var(--input-text, var(--fg-color))", border: "1px solid var(--border-color)", borderRadius: "4px" } });
@@ -338,7 +363,7 @@ function renderVault(root) {
     try {
       const r = await api.fetchApi("/lfme/login", { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ password: v }) });
       const j = await r.json().catch(() => ({}));
-      if (r.ok) { loginMsg.textContent = ""; showVault(); return; }
+      if (r.ok) { loginMsg.textContent = ""; showVault(); authChanged(); return; }
       loginMsg.textContent = r.status === 429 ? `잠시 뒤 다시 시도하세요(${j.retry_after ?? "?"}초)` : (j.error || "로그인 실패");
     } catch (e) { loginMsg.textContent = "로그인 실패: " + e.message; }
   };
@@ -389,14 +414,78 @@ function renderVault(root) {
     try { data = await listAll(); draw(); }
     catch (e) { if (e.message === "잠김") showLogin("잠김 — 비밀번호를 입력하세요"); else status.textContent = "목록 실패: " + e.message; }
   }
-  (async () => {
+  async function check() {
     try {
       const r = await api.fetchApi("/lfme/auth", { cache: "no-store" });
       const j = await r.json();
-      if (r.ok && j.locked === false) showVault();
-      else showLogin(j.configured === false ? "비밀번호가 아직 설정되지 않았어요(keytool set-password)" : "");
+      if (r.ok && j.setup) holder.replaceChildren(setupPanel(j, () => { showVault(); authChanged(); }));
+      else if (r.ok && j.locked === false) showVault();
+      else showLogin(r.status === 403 ? "이 주소에서는 보관함을 열 수 없어요(LFME_ALLOW_CIDRS/HOSTS)" : "");
     } catch (e) { showLogin("서버에 연결할 수 없어요"); }
-  })();
+  }
+  // 탭이 화면에 붙어 있을 때만 알림에 반응(닫힌 탭은 아무 일도 안 함)
+  const onChange = () => { if (!root.isConnected) { LISTENERS.delete(onChange); return; } if (holder.firstChild === vaultBox) load(); else if (holder.firstChild === loginBox) check(); };
+  LISTENERS.add(onChange);
+  check();
+}
+
+// ---------- 첫 실행 설정(install.sh 없이) ----------
+// 키를 새로 만들거나 복구 문구로 되살리고, 보관함 비밀번호를 정한다. 복구 문구는 이 화면에 한 번만 보이고
+// 확인이 끝나면 DOM·변수에서 지운다. 콘솔·서버 로그에 남기지 않는다.
+function setupPanel(st, done) {
+  const inputStyle = { width: "100%", boxSizing: "border-box", padding: "4px 6px", background: "var(--comfy-input-bg)",
+    color: "var(--input-text, var(--fg-color))", border: "1px solid var(--border-color)", borderRadius: "4px" };
+  const pw1 = el("input", { type: "password", autocomplete: "new-password", placeholder: st.configured ? "보관함 비밀번호(이미 있음)" : "새 보관함 비밀번호(12자 이상)", style: inputStyle });
+  const pw2 = el("input", { type: "password", autocomplete: "new-password", placeholder: "한 번 더", style: inputStyle });
+  const restore = el("textarea", { rows: "3", autocomplete: "off", spellcheck: "false", placeholder: "(선택) 예전 키의 복구 문구 24단어 — 비우면 새 키를 만듭니다", style: inputStyle });
+  const msg = el("div", { style: { fontSize: "12px", minHeight: "16px", wordBreak: "break-all" } });
+  const box = el("div", { style: { padding: "8px", display: "flex", flexDirection: "column", gap: "8px", color: "var(--fg-color)" } });
+  const go = async () => {
+    const a = pw1.value, b = pw2.value, ph = restore.value.trim();
+    if (!st.configured && a !== b) { msg.textContent = "두 비밀번호가 달라요"; return; }
+    msg.textContent = "설정 중…";
+    try {
+      const r = await api.fetchApi("/lfme/setup", { method: "POST", headers: { ...H, "Content-Type": "application/json" },
+        body: JSON.stringify(ph && !st.key ? { password: a, phrase: ph } : { password: a }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { msg.textContent = j.error || ("설정 실패 " + r.status); return; }
+      pw1.value = pw2.value = restore.value = "";
+      if (j.phrase) box.replaceChildren(phraseCard(j.phrase, j.fingerprint, done));
+      else done();
+    } catch (e) { msg.textContent = "설정 실패: " + e.message; }
+  };
+  const kids = [el("div", { style: { fontWeight: "600" } }, "암호화 보관함 — 처음 설정"),
+    el("div", { style: { fontSize: "12px", opacity: 0.85 } }, st.key
+      ? "키는 이미 있어요. 보관함 비밀번호만 정하면 됩니다."
+      : "이 컴퓨터에 LFME 키가 아직 없어요. 키를 만들고(또는 복구 문구로 되살리고) 보관함 비밀번호를 정합니다. 키는 ~/.config/comfyui-lfme 에 이 계정만 읽을 수 있게 저장돼요.")];
+  kids.push(pw1);
+  if (!st.configured) kids.push(pw2);
+  if (!st.key) kids.push(restore);
+  kids.push(button("설정하기", go), msg);
+  box.append(...kids);
+  return box;
+}
+
+function phraseCard(phrase, fp, done) {
+  let words = phrase.split(" ");
+  const grid = el("div", { style: { display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "2px 8px", fontFamily: "monospace", fontSize: "13px", userSelect: "text" } });
+  words.forEach((w, i) => grid.append(el("div", {}, `${i + 1}. ${w}`)));
+  const box = el("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } });
+  const ask = [Math.floor(Math.random() * 12), 12 + Math.floor(Math.random() * 12)];
+  const ins = ask.map((i) => el("input", { type: "text", autocomplete: "off", spellcheck: "false", placeholder: `${i + 1}번째 단어`,
+    style: { width: "100%", boxSizing: "border-box", padding: "4px 6px", background: "var(--comfy-input-bg)", color: "var(--input-text, var(--fg-color))", border: "1px solid var(--border-color)", borderRadius: "4px" } }));
+  const msg = el("div", { style: { fontSize: "12px", minHeight: "16px" } });
+  const wipe = () => { grid.replaceChildren(); words = phrase = null; };
+  const check = el("div", { style: { display: "none", flexDirection: "column", gap: "6px" } }, ...ins,
+    button("확인", () => {
+      if (ins.every((x, k) => x.value.trim().toLowerCase() === words[ask[k]])) { ins.forEach((x) => (x.value = "")); wipe(); done(); }
+      else msg.textContent = "틀렸어요. 적어 둔 문구를 다시 확인하세요.";
+    }), msg);
+  const shown = button("적어 두었어요", () => { grid.style.filter = "blur(6px)"; shown.remove(); check.style.display = "flex"; ins[0].focus(); });
+  box.append(el("div", { style: { fontWeight: "600" } }, "복구 문구(24단어) — 지금 한 번만 보여 줍니다"),
+    el("div", { style: { fontSize: "12px", opacity: 0.85 } }, "종이에 적어 안전한 곳에 두세요. 사진·클라우드·메신저에 저장하지 마세요. 키를 잃으면 이 문구로만 암호 파일을 되살릴 수 있어요."),
+    grid, el("div", { style: { fontSize: "11px", opacity: 0.7 } }, `키 지문: ${fp}`), shown, check);
+  return box;
 }
 
 app.registerExtension({

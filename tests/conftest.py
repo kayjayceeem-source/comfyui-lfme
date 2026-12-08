@@ -17,6 +17,7 @@ if not os.environ.get("CREDENTIALS_DIRECTORY"):
     for n in ("lfme.key", "lfme-test.key"):
         shutil.copy(FIX / "test.key", os.path.join(_cred, n))
     os.environ["CREDENTIALS_DIRECTORY"] = _cred
+os.environ.setdefault("LFME_KEY_DIR", tempfile.mkdtemp(prefix="lfme-localkey-"))   # 첫 실행 로컬 키 폴더(시험마다 빈 곳)
 
 
 @pytest.fixture(scope="session")

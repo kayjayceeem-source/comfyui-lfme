@@ -41,8 +41,26 @@ NO_STORE = {"Cache-Control": "no-store, private, max-age=0", "Pragma": "no-cache
             "Content-Security-Policy": "default-src 'none'; sandbox"}
 
 
+INSTALLED_PW = "/var/lib/comfyui-lfme/route-password"      # install-ws.sh 가 만드는 곳
+
+
+def local_dir() -> str:
+    """install.sh 없이 쓸 때 키·비밀번호 해시를 두는 폴더(LFME_KEY_DIR, 기본 ~/.config/comfyui-lfme). 0700."""
+    d = os.environ.get("LFME_KEY_DIR")
+    if d:
+        return d
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "comfyui-lfme")
+
+
 def password_path() -> str:
-    return os.environ.get("LFME_PASSWORD_FILE") or "/var/lib/comfyui-lfme/route-password"
+    """LFME_PASSWORD_FILE > 설치판 경로(있으면) > 로컬 폴더(첫 실행 설정)."""
+    p = os.environ.get("LFME_PASSWORD_FILE")
+    if p:
+        return p
+    if os.path.lexists(INSTALLED_PW):
+        return INSTALLED_PW
+    return os.path.join(local_dir(), "route-password")
 
 
 def session_ttl() -> int:
@@ -530,6 +548,7 @@ PUBLIC = {
     ("GET", "/lfme/auth"),
     ("POST", "/lfme/login"),
     ("POST", "/lfme/logout"),
+    ("POST", "/lfme/setup"),       # firstrun: 자체 검사(입구 + 이미 설정됐으면 409, 비밀번호 있으면 그 비밀번호)
 }
 
 

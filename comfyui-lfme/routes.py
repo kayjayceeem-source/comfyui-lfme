@@ -3,7 +3,9 @@
 - GET  /lfme/list                     encrypted 폴더 목록(이름·크기만)
 - GET  /lfme/view?type=&file=&thumb=&dl=  메모리에서 복호화해 스트리밍(Range 지원). thumb=1 이면 작은 JPEG.
 - POST /lfme/upload?mode=stage|store  여러 파일 업로드. stage = 메모리 보관(업로드 노드), store = 바로 암호화(보관함 탭)
-- POST /lfme/zip    {files:[{type,file}]}  고른 파일을 복호화하며 zip 으로 스트리밍
+- POST /lfme/zip    {files:[{type,file}][,ticket:true]}  고른 파일을 복호화하며 zip 으로 스트리밍(ticket 이면 1회용 GET 주소)
+- GET  /lfme/zip?ticket=  위 표로 브라우저가 바로 내려받음
+- GET  /lfme/auth, POST /lfme/setup  잠김 상태·첫 실행 설정(firstrun.py)
 - POST /lfme/delete {files:[{type,file}]}  암호 파일 삭제
 
 모든 응답: Cache-Control: no-store. 디스크에 평문을 쓰지 않음. 경로는 encrypted 안만(vault, O_NOFOLLOW·dir_fd).
@@ -27,7 +29,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from . import auth, lfme, vault
+from . import auth, events, firstrun, lfme, vault
 from . import nodes as N
 
 NO_STORE = {"Cache-Control": "no-store, private, max-age=0", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff",
@@ -332,26 +334,38 @@ async def _upload_body(req, mode, key, name_mode):
 
 # ---------- zip ----------
 class _QW(io.RawIOBase):
-    """zipfile 이 쓰는 바이트를 큐로(디스크 없음). 탐색 불가 스트림 → zipfile 이 데이터 서술자 사용."""
+    """zipfile 이 쓰는 바이트를 큐로(디스크 없음). 탐색 불가 스트림 → zipfile 이 데이터 서술자 사용.
+    stop(Event)이 켜지면(받는 쪽이 끊음) 한 번 예외를 올려 작업을 멈추고, 그 뒤 쓰기(zipfile 정리)는 버린다."""
 
-    def __init__(self, q):
+    def __init__(self, q, stop=None):
         self.q = q
-        self.buf = bytearray()
+        self.stop = stop
+        self.dead = False
+        self.parts: list = []      # 조각 참조만 모았다가 1MB 마다 한 번 join(bytearray 키우기·복사 반복 없음)
+        self.n = 0
 
     def writable(self):
         return True
 
     def write(self, b):
-        self.buf += b
-        if len(self.buf) >= 1 << 20:
-            self.q.put(bytes(self.buf))
-            self.buf.clear()
-        return len(b)
+        n = len(b)
+        if self.dead:
+            return n
+        if self.stop is not None and self.stop.is_set():
+            self.dead = True
+            self.parts = []
+            raise ConnectionAbortedError("받는 쪽이 끊음")
+        self.parts.append(b if isinstance(b, bytes) else bytes(b))
+        self.n += n
+        if self.n >= 1 << 20:
+            self.flush()
+        return n
 
     def flush(self):
-        if self.buf:
-            self.q.put(bytes(self.buf))
-            self.buf.clear()
+        if self.parts and not self.dead:
+            self.q.put(b"".join(self.parts))
+            self.parts = []
+            self.n = 0
 
 
 def _check_files(body) -> list[tuple[str, str]]:
@@ -372,9 +386,9 @@ def _check_files(body) -> list[tuple[str, str]]:
     return out
 
 
-def _zip_worker(items, key, q, err):
+def _zip_worker(items, key, q, err, stop=None):
     try:
-        qw = _QW(q)
+        qw = _QW(q, stop)
         zf = zipfile.ZipFile(qw, "w", compression=zipfile.ZIP_STORED, allowZip64=True)
         used = set()
         for t, f, mtime in items:
@@ -403,11 +417,6 @@ def _zip_worker(items, key, q, err):
     except BaseException as e:      # noqa: BLE001
         err.append(e)
     finally:
-        for it in items:
-            try:
-                os.close(it[2])
-            except OSError:
-                pass
         q.put(None)
 
 
@@ -420,7 +429,50 @@ def _plain_size_of(kind, f):
         os.close(fd)
 
 
+ZIP_TICKET_TTL = 60.0
+_ZIP_TICKETS: dict[str, tuple] = {}      # 표 -> (만료 monotonic, 세션 쿠키 해시, items, key_id). 한 번 쓰면 지움.
+
+
+def _sess_tag(req) -> str:
+    import hashlib
+    return hashlib.sha256((req.cookies.get(auth.COOKIE) or "").encode()).hexdigest()
+
+
+def _put_ticket(req, items, kid) -> str:
+    import secrets
+    now = time.monotonic()
+    for t in [t for t, v in _ZIP_TICKETS.items() if v[0] < now]:     # 타이머 없이, 새 표를 만들 때만 정리
+        _ZIP_TICKETS.pop(t, None)
+    while len(_ZIP_TICKETS) >= 16:
+        _ZIP_TICKETS.pop(next(iter(_ZIP_TICKETS)))
+    t = secrets.token_urlsafe(24)
+    _ZIP_TICKETS[t] = (now + ZIP_TICKET_TTL, _sess_tag(req), items, kid)
+    return t
+
+
+def _take_ticket(req, t: str):
+    v = _ZIP_TICKETS.pop(t or "", None)
+    if not v or v[0] < time.monotonic() or v[1] != _sess_tag(req):
+        return None
+    return v[2], v[3]
+
+
 async def zip_handler(req):
+    """POST {files, key_id}: 바로 zip 스트림(예전 방식, fetch 가 통째로 받음).
+    POST {files, key_id, ticket:true}: 검사만 하고 1회용 표(60초, 같은 세션만) → GET /lfme/zip?ticket= 로
+    브라우저 다운로드 관리자가 바로 받아 디스크에 흘려 씀(탭 메모리에 zip 을 통째로 들지 않음)."""
+    if req.method == "GET":
+        if not origin_ok(req, False):
+            return _err(403, "다른 출처 요청은 막혀 있어요")
+        got_t = _take_ticket(req, req.query.get("ticket", ""))
+        if got_t is None:
+            return _err(410, "zip 표가 없거나 만료됐어요. 다시 누르세요")
+        items, kid = got_t
+        try:
+            key = await asyncio.to_thread(vault.load_key, kid)
+        except RuntimeError as e:
+            return _err(422, str(e))
+        return await _zip_stream(req, items, key)
     if not origin_ok(req, True):
         return _err(403, "다른 출처 요청은 막혀 있어요(X-LFME 헤더 필요)")
     try:
@@ -443,6 +495,13 @@ async def zip_handler(req):
             items.append((kind, f, mtime))
     except (ValueError, TypeError, lfme.LFMEError) as e:
         return _err(400, str(e))
+    if body.get("ticket") is True:
+        t = _put_ticket(req, items, kid)
+        return web.json_response({"url": f"/lfme/zip?ticket={t}", "files": len(items), "bytes": total}, headers=_hdr())
+    return await _zip_stream(req, items, key)
+
+
+async def _zip_stream(req, items, key):
     got = False
     try:
         await asyncio.wait_for(_ZIP_SEM.acquire(), timeout=30)
@@ -451,7 +510,8 @@ async def zip_handler(req):
         return _err(429, "zip 이 혼잡해요. 잠시 뒤에 다시 시도하세요")
     q: queue.Queue = queue.Queue(maxsize=8)
     err: list = []
-    th = threading.Thread(target=_zip_worker, args=(items, key, q, err), daemon=True)
+    stop = threading.Event()
+    th = threading.Thread(target=_zip_worker, args=(items, key, q, err, stop), daemon=True)
     try:
         resp = web.StreamResponse(status=200, headers=_hdr(**{
             "Content-Type": "application/zip",
@@ -465,6 +525,7 @@ async def zip_handler(req):
                     break
                 await resp.write(b)
         except (ConnectionResetError, asyncio.CancelledError):
+            stop.set()                    # 받는 쪽이 끊으면 남은 파일을 복호화하지 않고 바로 멈춤
             while th.is_alive():
                 try:
                     q.get_nowait()
@@ -497,17 +558,21 @@ async def delete_handler(req):
             done.append({"type": t, "file": f})
         except (ValueError, OSError) as e:
             errors.append({"type": t, "file": f, "error": str(e)})
+    if done:
+        events.changed("delete")
     return web.json_response({"ok": done, "errors": errors}, headers=_hdr())
 
 
 def register(routes) -> None:
     routes.get("/lfme/list")(list_handler)
     routes.get("/lfme/view")(view_handler)
-    routes.get("/lfme/auth")(auth.auth_status)
+    routes.get("/lfme/auth")(firstrun.status_handler)
+    routes.post("/lfme/setup")(firstrun.setup_handler)
     routes.post("/lfme/login")(auth.login_handler)
     routes.post("/lfme/logout")(auth.logout_handler)
     routes.post("/lfme/upload")(upload_handler)
     routes.post("/lfme/zip")(zip_handler)
+    routes.get("/lfme/zip")(zip_handler)
     routes.post("/lfme/delete")(delete_handler)
 
 

@@ -3,7 +3,7 @@
 평문 규칙:
 - 복호화 평문은 메모리(memfd)에만. ffmpeg 에는 /proc/self/fd/N 으로 넘김. input/·temp/·output/ 에 평문을 쓰지 않음.
 - 미리보기·다운로드는 routes.py 가 요청 때 메모리에서 복호화해 보냄(no-store). 노드 실행 경로에서는 미리보기를 만들지 않음.
-- 키는 $CREDENTIALS_DIRECTORY 에서만(vault.load_key). 노드 입력·웹으로 받지 않음.
+- 키는 $CREDENTIALS_DIRECTORY 또는 로컬 키 폴더에서만(vault.load_key). 노드 입력으로 받지 않음(웹은 첫 실행 설정 때만).
 - M-1: 불러올 때 코어 덤프 끔(RLIMIT_CORE=0, PR_SET_DUMPABLE=0). 키·평문이 덤프로 디스크에 남지 않게.
 """
 from __future__ import annotations
@@ -24,7 +24,7 @@ import torch
 
 import folder_paths
 
-from . import lfme, media, vault
+from . import events, lfme, media, vault
 from .vault import (_SHM, MemFile, key_ids, load_key, STAGE, KINDS)  # noqa: F401  (테스트·다른 모듈에서 씀)
 
 IN_SUB = OUT_SUB = vault.SUB
@@ -154,7 +154,7 @@ def _ffprobe() -> str | None:
 def _child_env() -> dict:
     """I-2: 하위 프로세스에 자격증명 폴더 경로를 넘기지 않음."""
     env = dict(os.environ)
-    for k in ("CREDENTIALS_DIRECTORY", "LFME_KEY_FILE"):
+    for k in ("CREDENTIALS_DIRECTORY", "LFME_KEY_FILE", "LFME_KEY_DIR"):
         env.pop(k, None)
     return env
 
@@ -1054,6 +1054,8 @@ def _save_sealed(src, size: int, prefix: str, ext: str, key, owner, asset, dest:
             raise
     finally:
         os.close(efd)
+    if dest == "output":
+        events.changed("output")
     return f"{OUT_SUB}/{name}"
 
 

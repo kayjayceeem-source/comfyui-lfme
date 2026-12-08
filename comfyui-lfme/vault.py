@@ -2,7 +2,8 @@
 
 - 경로: input/encrypted, output/encrypted 안만. 폴더 fd 에서 한 요소씩 O_NOFOLLOW 로 연다(L-2 TOCTOU 방지).
 - 평문은 memfd(이름 없는 메모리 파일)에만. 디스크 임시 파일은 암호문(.lfme-tmp-*)만.
-- 키는 $CREDENTIALS_DIRECTORY 의 lfme.key 또는 comfyui-lfme.key(systemd 254–256 이름 바꾸기 없음), lfme-<id>.key 에서만.
+- 키는 $CREDENTIALS_DIRECTORY(설치판) 또는 첫 실행 설정이 만든 로컬 키 폴더(local_key_dir, 0700)의
+  lfme.key 또는 comfyui-lfme.key(systemd 254–256 이름 바꾸기 없음), lfme-<id>.key 에서만.
 - 웹·노드 입력으로 키를 받지 않는다. 보관함 라우트 비밀번호와는 별개.
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ import time
 
 import folder_paths
 
-from . import lfme
+from . import auth, events, lfme
 
 SUB = "encrypted"
 KINDS = ("image", "video")
@@ -50,6 +51,43 @@ def _cred_dir() -> str | None:
     return d if d and os.path.isdir(d) else None
 
 
+def local_key_dir() -> str:
+    """install.sh 없이 쓸 때 첫 실행 설정이 키를 두는 곳(0700 폴더, 0600 파일). ComfyUI 폴더·웹 경로 밖."""
+    return auth.local_dir()
+
+
+def _private_dir(d: str) -> bool:
+    """내 소유·심볼릭 링크 아님·그룹/남 권한 없음일 때만 키 폴더로 인정(ssh 와 같은 규칙)."""
+    try:
+        st = os.lstat(d)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not (st.st_mode & 0o077)
+
+
+def _has_key_file(d: str) -> bool:
+    try:
+        return any(n == "comfyui-lfme.key" or _KEY_RE.match(n) for n in os.listdir(d))
+    except OSError:
+        return False
+
+
+def key_dir() -> str | None:
+    """키 폴더: systemd credential(설치판)이 우선, 없으면 첫 실행 설정이 만든 로컬 폴더."""
+    d = _cred_dir()
+    if d and _has_key_file(d):
+        return d
+    loc = local_key_dir()
+    if _private_dir(loc) and _has_key_file(loc):
+        return loc
+    return d
+
+
+def has_key() -> bool:
+    d = key_dir()
+    return bool(d) and _has_key_file(d)
+
+
 def _key_names(kid: str) -> list[str]:
     """default 는 lfme.key 와 comfyui-lfme.key 둘 다 시도(A-M4r: systemd 254–256 은 이름을 안 바꿈)."""
     if kid == "default":
@@ -58,7 +96,7 @@ def _key_names(kid: str) -> list[str]:
 
 
 def key_ids() -> list[str]:
-    d = _cred_dir()
+    d = key_dir()
     ids = []
     if d:
         for n in sorted(os.listdir(d)):
@@ -75,9 +113,9 @@ def key_ids() -> list[str]:
 
 def load_key(kid: str) -> lfme.Key:
     """키가 없거나 못 읽으면 이 노드만 오류(M-4: ComfyUI 는 계속 뜬다)."""
-    d = _cred_dir()
+    d = key_dir()
     if not d:
-        raise RuntimeError("LFME 키가 없어요: comfyui.service 에 키 credential 이 안 들어왔어요(README '키 문제 해결')")
+        raise RuntimeError("LFME 키가 없어요: 왼쪽 '암호화 보관함' 탭에서 처음 설정을 하세요(설치판은 README '키 문제 해결')")
     if kid != "default" and not re.fullmatch(r"[A-Za-z0-9_]{1,32}", kid or ""):
         raise RuntimeError("키 id 형식이 틀려요")
     last = None
@@ -458,6 +496,7 @@ def store_upload(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep
             final = write_encrypted(dfd, n + ".lfme", src, mem.size(), key)
     finally:
         os.close(dfd)
+    events.changed("input")
     return f"{kind}/{final}"
 
 

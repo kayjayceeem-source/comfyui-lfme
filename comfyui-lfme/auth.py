@@ -642,15 +642,39 @@ def _lfme_node_names() -> frozenset:
         return frozenset()
 
 
+def _replacement_is_lfme(class_type: str) -> bool:
+    """D-I4: class_type 이 ComfyUI node_replace_manager 에서 LFME 노드로 교체되도록 등록됐나(게이트는 교체 훅보다 먼저 보므로 LFME 로 본다)."""
+    try:
+        srv = sys.modules.get("server")
+        ps = getattr(getattr(srv, "PromptServer", None), "instance", None)
+        nrm = getattr(ps, "node_replace_manager", None)
+        if nrm is None:
+            return False
+        if hasattr(nrm, "get_replacement"):
+            lst = nrm.get_replacement(class_type)
+        else:
+            reps = getattr(nrm, "_replacements", None)
+            lst = reps.get(class_type) if isinstance(reps, dict) else None
+        names = _lfme_node_names()
+        for r in (lst or []):
+            new = getattr(r, "new_node_id", None)
+            if isinstance(new, str) and (new in names or new.startswith("LFME")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def graph_has_lfme(graph) -> bool:
-    """API 형식 그래프({노드id: {class_type, inputs}})에 LFME 노드가 있나. 부분 그래프 정의(definitions.subgraphs)도 본다."""
+    """API 형식 그래프({노드id: {class_type, inputs}})에 LFME 노드가 있나. 부분 그래프 정의(definitions.subgraphs)도 본다.
+    D-I4: LFME 노드로 교체되도록 등록된 옛 이름도 LFME 로 본다."""
     names = _lfme_node_names()
     stack = [graph]
     while stack:
         g = stack.pop()
         if isinstance(g, dict):
             ct = g.get("class_type")
-            if isinstance(ct, str) and (ct in names or ct.startswith("LFME")):
+            if isinstance(ct, str) and (ct in names or ct.startswith("LFME") or _replacement_is_lfme(ct)):
                 return True
             stack.extend(g.values())
         elif isinstance(g, list):

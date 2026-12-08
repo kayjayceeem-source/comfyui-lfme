@@ -230,12 +230,35 @@ def _host_name(host: str) -> str:
     return h
 
 
+_TS_V4 = ipaddress.ip_network("100.64.0.0/10")          # Tailscale CGNAT
+_TS_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")       # Tailscale ULA
+
+
+def _ip_literal_host_ok(name: str) -> bool:
+    """D-L1: Host 가 IP 리터럴이면 DNS rebinding 이 불가능하다. loopback·Tailscale(100.64.0.0/10, fd7a:115c:a1e0::/48)은 허용,
+    사설 LAN 대역은 LFME_ALLOW_CIDRS(허용 피어 대역)에 들어 있을 때만 허용. 접속자 IP 검사(peer_ok)는 그대로."""
+    n = name[1:-1] if name.startswith("[") and name.endswith("]") else name
+    try:
+        ip = ipaddress.ip_address(n)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip in _TS_V4 or ip in _TS_V6:
+        return True
+    if ip.is_private:
+        return any(ip.version == net.version and ip in net for net in allow_cidrs())
+    return False
+
+
 def host_ok(req) -> bool:
     name = _host_name(req.headers.get("Host") or req.host or "")
     if not name:
         return False
     allowed = allow_hosts()
     if name in allowed:
+        return True
+    if _ip_literal_host_ok(name):
         return True
     # bare ipv6 without brackets
     if name.startswith("::") and f"[{name}]" in allowed:

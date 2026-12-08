@@ -149,3 +149,24 @@ def test_prompt_lfme_graph_with_session_needs_same_origin(N, R):
     assert o["other"] == 403, o
     assert o["same"] == 200 and o["none"] == 200, o
     assert o["core other"] == 200, o
+
+
+def test_host_ip_literal_allowed_only_for_loopback_tailscale_or_allowed_cidrs(N, R, monkeypatch):
+    # D-L1: IP 리터럴 Host — loopback·Tailscale 은 허용, 사설 LAN 은 LFME_ALLOW_CIDRS 안일 때만, 공인 IP·이름은 거부
+    import asyncio
+
+    async def main():
+        out = {}
+        async with TestClient(TestServer(_app(R))) as c:
+            async def ok(req):
+                return web.Response(text="ok")
+            for h in ("100.101.102.103:8188", "[fd7a:115c:a1e0::1]:8188", "127.0.0.1:8188", "192.168.0.10:8188", "10.0.0.5", "8.8.8.8", "evil.example"):
+                out[h] = (await c.get("/lfme/auth", headers={"Host": h})).status == 403
+            monkeypatch.setenv("LFME_ALLOW_CIDRS", "192.168.0.0/16")
+            for h in ("192.168.0.10:8188", "10.0.0.5"):
+                out["cidr " + h] = (await c.get("/lfme/auth", headers={"Host": h})).status == 403
+        return out
+    o = asyncio.run(main())
+    assert not o["100.101.102.103:8188"] and not o["[fd7a:115c:a1e0::1]:8188"] and not o["127.0.0.1:8188"], o
+    assert o["192.168.0.10:8188"] and o["10.0.0.5"] and o["8.8.8.8"] and o["evil.example"], o
+    assert not o["cidr 192.168.0.10:8188"] and o["cidr 10.0.0.5"], o

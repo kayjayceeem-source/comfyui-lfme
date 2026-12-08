@@ -15,6 +15,7 @@ import re
 import secrets
 import stat
 import threading
+import sys
 import time
 from urllib.parse import urlsplit
 
@@ -617,7 +618,20 @@ PUBLIC = {
 }
 
 
-PROMPT_BODY_MAX = int(os.environ.get("LFME_PROMPT_SCAN_MAX_MB", "64")) << 20   # /prompt 본문을 살펴볼 최대 크기
+_SCAN_WARNED: set = set()
+
+
+def prompt_scan_limit() -> int:
+    """/prompt 본문을 살펴볼 최대 크기(바이트). D-I2: LFME_PROMPT_SCAN_MAX_MB 가 정수가 아니면 경고 후 64, 1 보다 작으면 1."""
+    raw = os.environ.get("LFME_PROMPT_SCAN_MAX_MB", "64").strip()
+    try:
+        mb = int(raw)
+    except ValueError:
+        if raw not in _SCAN_WARNED:
+            _SCAN_WARNED.add(raw)
+            print(f"[LFME] LFME_PROMPT_SCAN_MAX_MB={raw!r} 는 정수가 아니에요 — 기본 64MiB 를 써요", file=sys.stderr)
+        mb = 64
+    return max(1, mb) << 20
 
 
 def _lfme_node_names() -> frozenset:
@@ -702,7 +716,7 @@ async def _prompt_gate(req):
     """C-H1: POST /prompt 본문의 그래프에 LFME 노드가 있으면 peer + 보관함 세션을 요구(X-LFME 는 요구하지 않음 — ComfyUI 프런트는 안 보냄).
     상한(LFME_PROMPT_SCAN_MAX_MB)을 넘는 본문은 413(닫힌 실패). D-M2: 우리가 확실히 해석할 수 없는 본문
     (JSON 해석 실패·중복 키·비UTF-8 charset)은 원문을 다시 훑지 않고 바로 400."""
-    limit = int(os.environ.get("LFME_PROMPT_SCAN_MAX_MB", "64")) << 20
+    limit = prompt_scan_limit()
     try:
         raw = await _read_capped(req, limit)
     except _TooLarge:

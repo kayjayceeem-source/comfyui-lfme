@@ -11,7 +11,7 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
    - 예전 키가 있으면 '복구 문구' 칸에 24단어를 넣어 같은 키로 되살린다(그때는 문구를 다시 보여 주지 않음).
    - 설정이 끝나면 그 브라우저는 바로 열린 상태가 된다. 이미 키·비밀번호가 다 있으면 설정은 거부된다(409). 비밀번호는 있고 키만 없으면 그 비밀번호를 알아야 키를 만들 수 있다.
    - 설정 요청도 다른 보관함 라우트와 같은 입구 검사(loopback 또는 `LFME_ALLOW_CIDRS`, `LFME_ALLOW_HOSTS`, 같은 출처, `X-LFME` 헤더)를 거친다.
-   - **설정 코드(주인 확인)**: 비밀번호가 아직 없으면(새 설치, 또는 키는 있는데 비밀번호 파일을 지운 경우) ComfyUI 를 켤 때 **1회용 설정 코드**를 만들어 콘솔(`[LFME] 처음 설정 코드: …`)에 찍고 키 폴더의 `setup-code`(0600)에 둔다. '처음 설정' 화면의 설정 코드 칸에 넣어야 설정된다(로그인과 같은 시도 제한). 설정이 끝나면 코드는 지워진다. Tailscale 등 허용 망이나 프록시 뒤의 다른 사람이 먼저 설정하는 것을 막는다.
+   - **설정 코드(주인 확인)**: 비밀번호가 아직 없으면(새 설치, 또는 키는 있는데 비밀번호 파일을 지운 경우) ComfyUI 를 켤 때 **1회용 설정 코드**를 만들어 콘솔(`[LFME] 처음 설정 코드: …`)에 찍고 키 폴더의 `setup-code`(0600)에 둔다. '처음 설정' 화면의 설정 코드 칸에 넣어야 설정된다(로그인과 같은 시도 제한). 설정이 끝나면 코드는 지워진다. Tailscale 등 허용 망이나 프록시 뒤의 다른 사람이 먼저 설정하는 것을 막는다. 코드는 진짜 콘솔(서비스면 journald)과 `setup-code` 파일에만 나온다(ComfyUI 의 `/internal/logs` 에는 안 나옴, W-M1). 설정을 끝내면 코드는 무효지만, 설정 전에는 콘솔 로그를 다른 사람과 공유하지 말 것. 시작 때 '옛 설정 코드 파일을 믿을 수 없어요' 가 나오면 그 `setup-code` 파일을 지우고 다시 시작한다(W-L1).
    - **설치판(systemd credential 키)인데 비밀번호만 없으면** 웹 설정 화면은 나오지 않고 설정 요청은 409 다. 서버에서 `sudo python3 /opt/comfyui-lfme/tools/lfme_keytool.py set-password` 로 정한다.
 3. **업데이트**: `python3 build_update_zip.py` 가 `release/comfyui-lfme-update-<날짜>-<커밋>.zip` 을 만든다(안에 `comfyui-lfme/` 하나만 — 시험·venv·로그·fixtures·notes·캐시·키 없음). 받는 쪽은 `custom_nodes` 에서 `unzip -o <zip>` → `sudo systemctl restart comfyui`.
    예전 `install-ws.sh` 설치판처럼 `custom_nodes/comfyui-lfme` 가 `/opt/comfyui-lfme` 링크면 `sudo unzip -o <zip> -d /opt`.
@@ -122,6 +122,8 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 - 암호화 업로드(여러 파일, 같은 라우트), 여러 개 골라 **zip 받기**(복호화 스트림 — 서버가 1회용 표를 주고 브라우저 다운로드가 바로 받아 디스크에 씀. 탭 메모리에 zip 을 통째로 들지 않음), **목록 내보내기**(manifest — 비상 복호화 CLI 가 읽음), **삭제**(확인 창, `.lfme` 만).
 - 노드 미리보기: Load 노드는 고른 파일을 메모리에서 풀어 보여주고, Save 노드는 결과 미리보기와 "⬇ 평문으로 받기" 링크를 보여준다. 미리보기는 실행이 끝난 뒤 브라우저가 따로 부르므로 실행 시간에 들어가지 않는다.
 
+- 파일 이름: 한글·공백·이모지를 받고 NFC 로 저장한다. 멀티파트 `filename` 안의 `%XX` 는 **해석하지 않고 글자 그대로** 쓴다(경로 인코딩으로 폴더를 벗어나지 못하게 하는 방어). 브라우저는 UTF-8 이름을 그대로 보내므로 한글이 정상이다. 파이썬 `aiohttp.FormData` 처럼 이름을 퍼센트 인코딩해 보내는 클라이언트는 `%ED%95%9C…` 같은 이름으로 저장될 수 있다(W-I8).
+
 ## 라우트 (PromptServer, `/lfme/*` 와 `/api/lfme/*`)
 | 라우트 | 하는 일 |
 |---|---|
@@ -157,6 +159,8 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 | LFME_PATH_MODE / LFME_PATH_TTL_S | memfd / 3600 | path 출력 방식(memfd\|shm) / 최대 수명 |
 | LFME_KEY_DIR | `~/.config/comfyui-lfme` | 첫 실행 설정이 키(`lfme.key`)·비밀번호 해시(`route-password`)를 두는 폴더. 내 소유·0700 일 때만 키 폴더로 인정 |
 | LFME_PASSWORD_FILE | 설치판 `/var/lib/comfyui-lfme/route-password`(있으면), 없으면 `LFME_KEY_DIR/route-password` | 보관함 비밀번호 해시 |
+| LFME_ALLOW_DELETE | 1(켜짐) | 보관함 삭제(UI 의 🗑, `POST /lfme/delete`). **기본 켜짐**. 끄려면 `LFME_ALLOW_DELETE=0`. UI 는 한 번 더 눌러 확인하지만 서버는 세션·출처·`X-LFME` 만 보고, 삭제는 되돌릴 수 없다(W-I3) |
+| LFME_DEDUP_UPLOAD | 1(켜짐) | 웹 업로드 때 같은 내용이면 새로 저장하지 않고 기존 이름을 알림. `0` 이면 업로드의 해시 계산·색인 확인·색인 기록을 모두 건너뜀(W-I5). '같은 파일 찾기' 버튼(요청할 때만 스캔)은 그대로 |
 
 ## 평문 규칙
 - 복호화 평문은 프로세스 메모리(BytesIO 또는 memfd)에만 둔다. ffmpeg 에는 `/proc/self/fd/N` 으로 넘긴다. 다운로드는 라우트가 스트리밍한다. input/·temp/·output/·/tmp 에 평문을 쓰지 않는다.
@@ -190,7 +194,7 @@ host 키 방식이면 OS 재설치·디스크 교체 때 credential 도 같이 �
 ### 로컬 키 폴더 주의
 - **홈 백업에서 키 폴더를 빼세요**: `~/.config/comfyui-lfme`(또는 `LFME_KEY_DIR`). 백업에 키 파일이 같이 들어가면 백업만으로 암호 파일을 풀 수 있다. 예) `tar --exclude='.config/comfyui-lfme' …`, rsync `--exclude=.config/comfyui-lfme`, Time Machine 제외 목록.
 - 키 폴더는 ComfyUI 폴더(base/input/output/temp/user) 안에 둘 수 없다(거부). 이미 있는 키 폴더가 다른 사용자에게 열려 있으면(예: 0755) 조용히 고치지 않고 거부한다 — 키가 노출됐을 수 있으니 폴더를 옮기고 복구 문구로 새 폴더(0700)에 되살리거나 새 키를 만든다.
-- 로컬 키를 systemd-creds 로 옮기기(한 줄, root; systemd 254 이상): `sudo sh -c 'systemd-creds encrypt --with-key=host --name=comfyui-lfme.key - /etc/credstore.encrypted/comfyui-lfme.key < ~/.config/comfyui-lfme/lfme.key && install -d -m 0700 /etc/systemd/system/comfyui.service.d && printf "[Service]\nImportCredential=comfyui-lfme.key:lfme.key\n" > /etc/systemd/system/comfyui.service.d/lfme-cred.conf && systemctl daemon-reload'` → 재시작 뒤 `lfme_keytool.py verify` 지문이 같으면 로컬 키 파일을 지운다(systemd 254–256 은 `ImportCredential=comfyui-lfme.key`).
+- 로컬 키를 systemd-creds 로 옮기기(한 줄, root; systemd 254 이상): `sudo sh -c 'systemd-creds encrypt --with-key=host --name=comfyui-lfme.key - /etc/credstore.encrypted/comfyui-lfme.key < "$1/.config/comfyui-lfme/lfme.key" && install -d -m 0700 /etc/systemd/system/comfyui.service.d && printf "[Service]\nImportCredential=comfyui-lfme.key:lfme.key\n" > /etc/systemd/system/comfyui.service.d/lfme-cred.conf && systemctl daemon-reload' sh "$HOME"` → 재시작 뒤 `lfme_keytool.py verify` 지문이 같으면 로컬 키 파일을 지운다(systemd 254–256 은 `ImportCredential=comfyui-lfme.key`).
 - **복구**: `sudo python3 /opt/comfyui-lfme/tools/lfme_keytool.py restore --with-key host` → 24단어를 입력(화면에 안 보임, 4글자 줄임 가능) → 체크섬 확인 → 기존 지문과 다르면 거부(`--force` 로만) → systemd-creds 로 다시 저장(이전 파일은 `.bak-시각`). 그다음 `sudo systemctl restart comfyui`.
 
 ## 비상 복호화 CLI (ComfyUI 없이)

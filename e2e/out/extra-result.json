@@ -1,0 +1,20 @@
+{
+ "korean_upload_status": 200,
+ "korean_saved_as_nfc": true,
+ "korean_in_list_nfc": true,
+ "korean_download_ok": true,
+ "korean_filename_star": true,
+ "korean_zip_name_nfc_utf8flag": true,
+ "dup_upload_not_stored": true,
+ "dup_existing_name": "image/사진 한글😀.png.lfme",
+ "dup_scan_status": 200,
+ "dup_scan_groups": 0,
+ "delete_x_buttons": 6,
+ "delete_first_click_label": "삭제?",
+ "delete_removed_korean": true,
+ "delete_input_count": [
+  5,
+  4
+ ],
+ "page_errors": []
+}

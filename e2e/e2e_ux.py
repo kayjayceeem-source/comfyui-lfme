@@ -56,6 +56,10 @@ def main():
         page.wait_for_selector(".lfme-vault :text('처음 설정')", timeout=20000)
         pws = page.locator(".lfme-vault input[type=password]")
         pws.nth(0).fill(PW); pws.nth(1).fill(PW)
+        code_in = page.locator(".lfme-vault input[placeholder^='설정 코드']")
+        OUT["setup_code_field"] = code_in.count() > 0
+        if code_in.count():
+            code_in.first.fill((KEYDIR / "setup-code").read_text().strip())   # 콘솔/파일의 1회용 코드(V-M1)
         page.locator(".lfme-vault button:has-text('설정하기')").click()
         page.wait_for_selector(".lfme-vault :text('복구 문구(24단어)')", timeout=20000)
         words = page.evaluate("""() => [...document.querySelectorAll('.lfme-vault div')].map(d => d.textContent)

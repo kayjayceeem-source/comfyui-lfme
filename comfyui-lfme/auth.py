@@ -44,13 +44,49 @@ NO_STORE = {"Cache-Control": "no-store, private, max-age=0", "Pragma": "no-cache
 INSTALLED_PW = "/var/lib/comfyui-lfme/route-password"      # install-ws.sh 가 만드는 곳
 
 
+def _comfy_roots() -> list[str]:
+    """ComfyUI 가 웹으로 내주거나 쓰는 폴더들(V-I2: 키 폴더를 여기 아래 두면 안 됨)."""
+    import sys
+    fp = sys.modules.get("folder_paths")
+    out = []
+    if fp is None:
+        return out
+    for attr in ("base_path", "models_dir", "user_directory"):
+        v = getattr(fp, attr, None)
+        if isinstance(v, str) and v:
+            out.append(v)
+    for fn in ("get_input_directory", "get_output_directory", "get_temp_directory", "get_user_directory"):
+        f = getattr(fp, fn, None)
+        try:
+            v = f() if callable(f) else None
+        except Exception:
+            v = None
+        if isinstance(v, str) and v:
+            out.append(v)
+    roots = []
+    for r in out:
+        r = os.path.realpath(r)
+        roots.append(r)
+    return roots
+
+
+def check_key_dir_location(d: str) -> None:
+    """V-I2: 키 폴더가 ComfyUI 폴더(base/input/output/temp/user) 안이면 거부."""
+    real = os.path.realpath(d)
+    for r in _comfy_roots():
+        if real == r or real.startswith(r.rstrip("/") + "/"):
+            raise RuntimeError(f"키 폴더를 ComfyUI 폴더 안({r})에 둘 수 없어요. LFME_KEY_DIR 를 ~/.config/comfyui-lfme 같은 바깥 폴더로 바꾸세요")
+
+
 def local_dir() -> str:
-    """install.sh 없이 쓸 때 키·비밀번호 해시를 두는 폴더(LFME_KEY_DIR, 기본 ~/.config/comfyui-lfme). 0700."""
+    """install.sh 없이 쓸 때 키·비밀번호 해시를 두는 폴더(LFME_KEY_DIR, 기본 ~/.config/comfyui-lfme). 0700.
+    ComfyUI 폴더 안이면 RuntimeError(V-I2)."""
     d = os.environ.get("LFME_KEY_DIR")
-    if d:
-        return d
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "comfyui-lfme")
+    if not d:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        d = os.path.join(base, "comfyui-lfme")
+    check_key_dir_location(d)
+    return d
 
 
 def password_path() -> str:

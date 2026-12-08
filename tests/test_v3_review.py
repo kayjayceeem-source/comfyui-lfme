@@ -134,3 +134,9 @@ def test_vi1_changed_payload_empty(N, monkeypatch):
     assert sent == [{}]
 
 
+def test_vi2_key_dir_inside_comfy_refused(N, R, tmp_path, monkeypatch):
+    monkeypatch.setenv("LFME_KEY_DIR", str(N.ROOT / "input" / "k"))
+    with pytest.raises(RuntimeError):
+        R.auth.local_dir()
+
+

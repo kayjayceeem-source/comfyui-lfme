@@ -1,0 +1,40 @@
+{
+ "phrase_words_shown": 24,
+ "key_file_mode": "0o600",
+ "key_dir_mode": "0o700",
+ "phrase_left_in_dom": false,
+ "phrase_in_server_log": false,
+ "phrase_in_console": false,
+ "load_node_locked_shown": true,
+ "unlock_to_node_updated_s": 0.623,
+ "reloads": 0,
+ "R_shows_disk_file": true,
+ "R_s": 0.403,
+ "upload_event_to_node_s": 0.181,
+ "run_to_save_preview_s": 0.083,
+ "dl_href": "http://127.0.0.1:8198/api/lfme/view?type=output&file=lfme_00",
+ "output_list_updated_by_event": true,
+ "download_plain_png": [
+  "PNG",
+  [
+   48,
+   32
+  ],
+  [
+   200,
+   30,
+   30
+  ]
+ ],
+ "zip_click_to_download_start_s": 0.061,
+ "zip_names": [
+  "input/image/a.png",
+  "input/image/b.png",
+  "input/image/c.png",
+  "input/image/disk.png"
+ ],
+ "zip_ok": true,
+ "console_errors": [],
+ "total_s": 9.6
+}
+

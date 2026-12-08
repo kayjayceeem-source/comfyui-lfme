@@ -197,13 +197,13 @@ def test_changed_event_on_store_save_delete(N, R, monkeypatch):
     mem = N.vault.MemFile()
     mem.write(plain(N, "photo.png.lfme"))
     rel = N.vault.store_upload(mem, "ev.png", "image", N.load_key("test"))
-    assert sent[-1] == ("lfme.changed", {"type": "input"})
+    assert sent[-1] == ("lfme.changed", {})
     N.LFMESavePhotoEncrypted().save(__import__("torch").zeros(1, 8, 8, 3), "evt", "png", 90, "test")
-    assert sent[-1] == ("lfme.changed", {"type": "output"})
+    assert sent[-1] == ("lfme.changed", {})
     async def t(c):
         await c.post("/lfme/delete", json={"files": [{"type": "input", "file": rel}]}, headers=H)
     run(R, t)
-    assert sent[-1] == ("lfme.changed", {"type": "delete"})
+    assert sent[-1] == ("lfme.changed", {})
     assert all("file" not in d and "name" not in d for _, d in sent)          # 이름은 안 보냄
 
 

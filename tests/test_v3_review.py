@@ -123,3 +123,14 @@ def test_vl4_keytool_phrase_key_dir(N, tmp_path):
     assert "--key-dir" in r.stdout
 
 
+def test_vi1_changed_payload_empty(N, monkeypatch):
+    sent = []
+    class PS:
+        def send_sync(self, ev, data, sid=None):
+            sent.append(data)
+    E = sys.modules['lfmepkg.events']
+    monkeypatch.setattr(E, "_PS", PS())
+    E.changed("input")
+    assert sent == [{}]
+
+

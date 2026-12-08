@@ -18,6 +18,7 @@ import resource
 import shutil
 import subprocess
 import threading
+import unicodedata
 
 import numpy as np
 import torch
@@ -37,7 +38,6 @@ try:
 except Exception:
     _VideoFromFile = _VideoContainer = None
     HAS_VIDEO = False
-_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 # ---------- M-1 코어 덤프 끄기 ----------
@@ -1016,8 +1016,14 @@ def _next_name(d: str, prefix: str, ext: str) -> str:
 
 
 def _check_prefix(p):
-    if not isinstance(p, str) or not _PREFIX_RE.match(p) or ".." in p:
-        raise ValueError("filename_prefix 는 영문·숫자·._- 만 (폴더 없이)")
+    """저장 이름 앞부분. 영문·숫자·한글·공백·이모지 등 허용, 경로 구분자·제어문자·숨김(앞의 점)·'..' 는 거부. NFC 로 맞춘다."""
+    if not isinstance(p, str):
+        raise ValueError("filename_prefix 는 문자열이어야 해요")
+    q = unicodedata.normalize("NFC", p).strip()
+    if (not q or len(q.encode()) > 180 or q.startswith(".") or ".." in q or "/" in q or "\\" in q
+            or media._CTRL_RE.search(q)):
+        raise ValueError("filename_prefix 에 경로 구분자(/ \\), 제어문자, 앞의 점, '..' 는 쓸 수 없어요(200바이트 안)")
+    return q
 
 
 def _save_sealed(src, size: int, prefix: str, ext: str, key, owner, asset, dest: str = "output") -> str:
@@ -1152,7 +1158,7 @@ class LFMESaveVideoEncrypted:
 
     def save(self, images=None, fps=24.0, filename_prefix="lfme", crf=19, key_id="default", audio=None,
              owner=lfme.DEFAULT_OWNER, asset=lfme.DEFAULT_ASSET, video=None, format="mp4"):
-        _check_prefix(filename_prefix)
+        filename_prefix = _check_prefix(filename_prefix)
         if format not in media.VIDEO_OUT:
             raise ValueError("format 은 " + "/".join(media.VIDEO_OUT))
         key = load_key(key_id)
@@ -1215,7 +1221,7 @@ class LFMESavePhotoEncrypted:
 
     def save(self, images, filename_prefix, format, quality, key_id, mask=None, owner=lfme.DEFAULT_OWNER, asset=lfme.DEFAULT_ASSET):
         from PIL import Image
-        _check_prefix(filename_prefix)
+        filename_prefix = _check_prefix(filename_prefix)
         if format not in ("png", "webp", "jpg"):
             raise ValueError("format 은 png/webp/jpg")
         key = load_key(key_id)

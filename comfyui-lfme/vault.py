@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import unicodedata
 import re
 import secrets
 import shutil
@@ -20,6 +21,7 @@ import time
 import folder_paths
 
 from . import auth, events, lfme
+from .media import _CTRL_RE
 
 SUB = "encrypted"
 KINDS = ("image", "video")
@@ -176,6 +178,9 @@ def split_rel(name) -> list[str]:
         raise TypeError("파일 이름은 문자열이어야 해요")
     if not name or "\x00" in name or "\\" in name or name.startswith("/") or len(name) > 1024:
         raise ValueError("파일 이름이 올바르지 않아요")
+    name = unicodedata.normalize("NFC", name)       # macOS/iOS 가 보내는 NFD 한글도 같은 파일로
+    if _CTRL_RE.search(name):
+        raise ValueError("파일 이름이 올바르지 않아요")
     parts = name.split("/")
     for p in parts:
         if p in ("", ".", "..") or p.startswith(".") or len(p.encode()) > 255:
@@ -222,17 +227,41 @@ def _walk_dirs(dfd: int, parts: list[str], create: bool = False) -> int:
         raise ValueError("허용된 폴더 밖이거나 없는 폴더예요") from None
 
 
-def open_enc_file(kind: str, rel) -> int:
-    """encrypted 안 일반 파일만 → 읽기 fd. 심볼릭 링크(폴더·파일)·.. ·숨김 거부."""
+def _disk_name(dfd: int, name: str) -> str:
+    """폴더 dfd 에서 NFC 가 같은 실제 이름(디스크가 NFD 로 저장돼 있어도 찾음). 없으면 그대로(여는 쪽에서 오류).
+    목록에 있는 이름만 돌려주므로 경로 검사는 그대로."""
+    try:
+        os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        return name
+    except OSError:
+        pass
+    want = unicodedata.normalize("NFC", name)
+    try:
+        for n in os.listdir(dfd):
+            if unicodedata.normalize("NFC", n) == want:
+                return n
+    except OSError:
+        pass
+    return name
+
+
+def _open_parts(kind: str, rel):
+    """(폴더 fd, 실제 파일 이름). 폴더 fd 는 부르는 쪽이 닫는다."""
     parts = split_rel(rel)
     efd = open_enc_dir(kind)
     try:
         dfd = _walk_dirs(efd, parts[:-1])
     finally:
         os.close(efd)
+    return dfd, _disk_name(dfd, parts[-1])
+
+
+def open_enc_file(kind: str, rel) -> int:
+    """encrypted 안 일반 파일만 → 읽기 fd. 심볼릭 링크(폴더·파일)·.. ·숨김 거부."""
+    dfd, leaf = _open_parts(kind, rel)
     try:
         try:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
         except OSError:
             raise ValueError(f"파일이 없어요: {rel}") from None
         st = os.fstat(fd)
@@ -252,19 +281,14 @@ def enc_path(kind: str, rel) -> str:
 
 
 def delete_enc_file(kind: str, rel) -> None:
-    parts = split_rel(rel)
-    if not parts[-1].endswith(".lfme"):
+    if not split_rel(rel)[-1].endswith(".lfme"):
         raise ValueError(".lfme 파일만 지울 수 있어요")
-    efd = open_enc_dir(kind)
+    dfd, leaf = _open_parts(kind, rel)
     try:
-        dfd = _walk_dirs(efd, parts[:-1])
-    finally:
-        os.close(efd)
-    try:
-        st = os.stat(parts[-1], dir_fd=dfd, follow_symlinks=False)
+        st = os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("일반 파일이 아니에요")
-        os.unlink(parts[-1], dir_fd=dfd)
+        os.unlink(leaf, dir_fd=dfd)
     except FileNotFoundError:
         raise ValueError(f"파일이 없어요: {rel}") from None
     finally:
@@ -290,7 +314,7 @@ def list_enc(kind: str, prefix: str = "") -> list[dict]:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            out.append({"type": kind, "file": os.path.relpath(p, base), "size": st.st_size,
+            out.append({"type": kind, "file": unicodedata.normalize("NFC", os.path.relpath(p, base)), "size": st.st_size,
                         "mtime": int(st.st_mtime), "kind": kind_of_name(n)})
     return out
 

@@ -138,7 +138,7 @@ def test_sniff_and_names(N):
     assert V.sniff(b"\0\0\0\x18ftypisom", "v.MP4") == "video"
     assert V.sniff(b"%!PS-Adobe", "x.eps") is None
     assert V.sniff(b"<html>", "x.html") is None
-    assert V.safe_name("../../etc/pa ss.PNG") == "pa_ss.png"
+    assert V.safe_name("../../etc/pa ss.PNG") == "pa ss.png"                   # 공백은 그대로(한글 이름 수정)
     assert V.safe_name(".hidden") == "hidden"
 
 
@@ -156,24 +156,24 @@ def test_upload_encrypt_nodes(N):
     (up,) = N.LFMEUploadBatch().run(json.dumps(toks))
     r = N.LFMEEncryptUploads().run(up, "test")
     files = r["result"][0].split("\n")
-    assert files == ["image/my_photo.png.lfme", "video/clip.mp4.lfme"]
+    assert files == ["image/my photo.png.lfme", "video/clip.mp4.lfme"]   # 공백은 그대로
     for f in files:
         p = N.ROOT / "input" / "encrypted" / f
         assert p.read_bytes()[:6] == b"LFME\0\2" and (p.stat().st_mode & 0o777) == 0o600
     assert N.STAGE.peek(toks[0]) is None                          # 메모리 보관 해제
     with pytest.raises(RuntimeError, match="만료"):
         N.LFMEEncryptUploads().run(up, "test")                    # 다시 실행하면 친절한 오류
-    img, _ = N.LFMELoadEncryptedPhoto().load("image/my_photo.png.lfme", "test")
+    img, _ = N.LFMELoadEncryptedPhoto().load("image/my photo.png.lfme", "test")
     assert tuple(img.shape) == (1, 129, 257, 3)
     _, _, _, n = N.LFMELoadEncryptedVideo().load("video/clip.mp4.lfme", "test", frame_load_cap=5)
     assert n == 5
     t3 = _stage(N, png, "my photo.png")
-    assert N.LFMEEncryptUploads().run([t3], "test", "keep")["result"][0] == "image/my_photo_1.png.lfme"   # 덮어쓰기 없음
+    assert N.LFMEEncryptUploads().run([t3], "test", "keep")["result"][0] == "image/my photo_1.png.lfme"   # 덮어쓰기 없음
     t4 = _stage(N, png, "secret-name.png")
     f4 = N.LFMEEncryptUploads().run([t4], "test", "random")["result"][0]
     assert "secret" not in f4 and f4.endswith(".png.lfme")
-    assert "image/my_photo.png.lfme" in N.LFMELoadEncryptedPhoto.INPUT_TYPES()["required"]["file"][0]
-    assert "image/my_photo.png.lfme" not in N.LFMELoadEncryptedVideo.INPUT_TYPES()["required"]["file"][0]
+    assert "image/my photo.png.lfme" in N.LFMELoadEncryptedPhoto.INPUT_TYPES()["required"]["file"][0]
+    assert "image/my photo.png.lfme" not in N.LFMELoadEncryptedVideo.INPUT_TYPES()["required"]["file"][0]
     with pytest.raises(ValueError):
         N.LFMEUploadBatch().run('{"a":1}')
 

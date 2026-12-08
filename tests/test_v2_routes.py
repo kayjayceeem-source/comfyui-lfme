@@ -49,7 +49,7 @@ def test_view_full_range_thumb(N, R):
         r = await c.get("/lfme/view", params=q, headers={"Range": f"bytes={len(mp4)}-"})
         assert r.status == 416
         r = await c.get("/lfme/view", params={"type": "input", "file": "photo.png.lfme", "dl": "1"})
-        assert await r.read() == png and 'attachment; filename="photo.png"' == r.headers["Content-Disposition"]
+        assert await r.read() == png and r.headers["Content-Disposition"].startswith('attachment; filename="photo.png"')
         for f in ("photo.png.lfme", "photo.jpg.lfme", "video.mp4.lfme"):
             r = await c.get("/lfme/view", params={"type": "input", "file": f, "thumb": "1"})
             b = await r.read()

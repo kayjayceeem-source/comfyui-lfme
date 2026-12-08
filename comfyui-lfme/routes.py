@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import threading
+import unicodedata
 import time
 import zipfile
 from urllib.parse import urlsplit
@@ -81,9 +82,16 @@ def _q(req):
 
 
 def _disp_name(rel: str) -> str:
-    n = os.path.basename(rel)
-    n = n[:-5] if n.endswith(".lfme") else n
-    return re.sub(r'[^A-Za-z0-9._-]', "_", n) or "file"
+    import unicodedata
+    n = unicodedata.normalize("NFC", os.path.basename(rel))
+    return n[:-5] if n.endswith(".lfme") else n
+
+
+def _content_disposition(kind: str, name: str) -> str:
+    """RFC 6266: 옛 클라이언트용 ASCII filename= 과 UTF-8 filename*= 둘 다(한글·이모지 이름 그대로)."""
+    from urllib.parse import quote
+    ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).strip() or "file"
+    return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 async def list_handler(req):
@@ -200,7 +208,7 @@ async def view_handler(req):
             return web.Response(status=416, headers=_hdr(**{"Content-Range": f"bytes */{size}"}))
         s, e = rng if rng else (0, size - 1)
         h = _hdr(**{"Accept-Ranges": "bytes", "Content-Type": ctype,
-                    "Content-Disposition": f'{"attachment" if dl else "inline"}; filename="{_disp_name(f)}"',
+                    "Content-Disposition": _content_disposition("attachment" if dl else "inline", _disp_name(f)),
                     "Content-Security-Policy": "sandbox; default-src 'none'"})
         if rng:
             h["Content-Range"] = f"bytes {s}-{e}/{size}"
@@ -392,7 +400,7 @@ def _zip_worker(items, key, q, err, stop=None):
         zf = zipfile.ZipFile(qw, "w", compression=zipfile.ZIP_STORED, allowZip64=True)
         used = set()
         for t, f, mtime in items:
-            nm = f"{t}/{f[:-5] if f.endswith('.lfme') else f}"
+            nm = unicodedata.normalize("NFC", f"{t}/{f[:-5] if f.endswith('.lfme') else f}")   # zip 안 이름도 NFC + UTF-8 플래그
             base, i = nm, 1
             while nm in used:
                 stem, dot, ext = base.rpartition(".")

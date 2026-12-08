@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import unicodedata
 import re
 
 IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "avif", "bmp"}
@@ -71,21 +72,40 @@ def sniff(head: bytes, name: str) -> str | None:
     return None
 
 
-_NAME_BAD = re.compile(r"[^A-Za-z0-9._-]+")
-
-
 def sniff_video_in(head: bytes, name: str) -> bool:
     """영상 로더가 받는 파일인지: 영상 컨테이너, 또는 gif/webp(움직이는 이미지)."""
     k = sniff(head, name)
     return k == "video" or (k == "image" and inner_ext(name) in ANIM_EXT)
 
 
-def safe_name(name: str) -> str:
-    n = os.path.basename(str(name or "")).strip()
-    n = _NAME_BAD.sub("_", n).lstrip("._-") or "file"
+_CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")   # 경로 검사용(구분자는 split_rel 이 따로)
+# 이름에서 막는 글자: 경로 구분자(/ \)·NUL·제어문자(C0/C1)·보이지 않는 방향 바꾸기 글자(파일 이름 위장). 한글·공백·이모지는 그대로.
+_NAME_BAD = re.compile("[/\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+NAME_MAX_BYTES = 200          # + ".lfme", 겹칠 때 "_N" 을 붙여도 파일 이름 255바이트 안
+
+
+def nfc(s: str) -> str:
+    return unicodedata.normalize("NFC", s)
+
+
+def _cut_bytes(s: str, n: int) -> str:
+    b = s.encode("utf-8")
+    return s if len(b) <= n else b[:n].decode("utf-8", "ignore")
+
+
+def clean_name(name) -> str:
+    """업로드·저장 이름 정리: NFC, 경로의 마지막 칸만, 위험 글자는 '_', 앞의 점·공백 제거(숨김 파일 방지), 바이트 길이 상한.
+    한글·공백·이모지는 그대로 둔다."""
+    n = nfc(str(name or "")).replace("\\", "/").split("/")[-1]
+    n = _NAME_BAD.sub("_", n).strip().lstrip("._ ") or "file"
     if "." in n:
         stem, ext = n.rsplit(".", 1)
-        n = f"{stem[:100] or 'file'}.{ext[:8].lower()}"
-    return n[:120]
+        ext = _cut_bytes(ext.lower(), 16)
+        n = f"{_cut_bytes(stem, NAME_MAX_BYTES - len(ext.encode()) - 1) or 'file'}.{ext}"
+    else:
+        n = _cut_bytes(n, NAME_MAX_BYTES)
+    return n
 
 
+def safe_name(name: str) -> str:
+    return clean_name(name)

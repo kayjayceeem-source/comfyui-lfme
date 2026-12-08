@@ -425,6 +425,8 @@ function renderVault(root) {
   }
   // 탭이 화면에 붙어 있을 때만 알림에 반응(닫힌 탭은 아무 일도 안 함)
   const onChange = () => { if (!root.isConnected) { LISTENERS.delete(onChange); return; } if (holder.firstChild === vaultBox) load(); else if (holder.firstChild === loginBox) check(); };
+  if (root._lfmeOnChange) LISTENERS.delete(root._lfmeOnChange);     // 탭을 다시 열어 render 가 또 불려도 하나만
+  root._lfmeOnChange = onChange;
   LISTENERS.add(onChange);
   check();
 }

@@ -12,7 +12,7 @@
 교차 출처 차단: Sec-Fetch-Site: cross-site 거부, Origin 이 있으면 Host 와 같아야 함.
 POST 는 X-LFME: 1 헤더 필수(다른 사이트의 폼·단순 요청은 이 헤더를 못 붙임).
 추가로 피어 IP·Host 허용 목록과 보관함 비밀번호 세션(쿠키)이 필요하다. 키·평문은 로그에 남기지 않는다.
-삭제는 LFME_ALLOW_DELETE=1 일 때만. LFME_ROUTES=0 이면 라우트를 등록하지 않는다.
+삭제는 기본 켜짐(LFME_ALLOW_DELETE=0 이면 끔). LFME_ROUTES=0 이면 라우트를 등록하지 않는다.
 """
 from __future__ import annotations
 
@@ -42,7 +42,9 @@ THUMB_MAX_VIDEO = int(os.environ.get("LFME_THUMB_MAX_VIDEO_MB", "1024")) * 1024 
 _THUMB_SEM = threading.BoundedSemaphore(2)        # 미리보기가 워크플로 실행 CPU 를 덜 뺏게
 _UPLOAD_LOCK = asyncio.Semaphore(max(1, vault.UPLOAD_SEM_N))
 _ZIP_SEM = asyncio.Semaphore(max(1, vault.ZIP_SEM_N))
-ALLOW_DELETE = os.environ.get("LFME_ALLOW_DELETE", "") in ("1", "true", "yes")
+def allow_delete() -> bool:
+    """삭제는 기본 켜짐(보관함 로그인 + 같은 출처 + X-LFME 필요). LFME_ALLOW_DELETE=0 으로 끌 수 있음."""
+    return os.environ.get("LFME_ALLOW_DELETE", "1") not in ("0", "false", "no")
 
 
 def _hdr(**kw):
@@ -98,7 +100,8 @@ async def list_handler(req):
     if not origin_ok(req, False):
         return _err(403, "다른 출처 요청은 막혀 있어요")
     def work():
-        return {"input": vault.list_enc("input"), "output": vault.list_enc("output"), "key_ids": vault.key_ids()}
+        return {"input": vault.list_enc("input"), "output": vault.list_enc("output"), "key_ids": vault.key_ids(),
+                "allow_delete": allow_delete()}
     return web.json_response(await asyncio.to_thread(work), headers=_hdr())
 
 
@@ -553,7 +556,7 @@ async def _zip_stream(req, items, key):
 async def delete_handler(req):
     if not origin_ok(req, True):
         return _err(403, "다른 출처 요청은 막혀 있어요(X-LFME 헤더 필요)")
-    if os.environ.get("LFME_ALLOW_DELETE", "") not in ("1", "true", "yes"):
+    if not allow_delete():
         return _err(403, "삭제가 꺼져 있어요(LFME_ALLOW_DELETE=1 일 때만)")
     try:
         files = _check_files(await req.json())

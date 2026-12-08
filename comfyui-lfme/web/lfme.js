@@ -80,6 +80,37 @@ function manifestOf(files) {
   return JSON.stringify({ lfme_manifest: 1, files }, null, 1);
 }
 
+// ---------- 삭제(한 번 더 눌러 확인) ----------
+async function deleteFiles(files) {
+  const r = await api.fetchApi("/lfme/delete", { method: "POST", headers: { ...H, "Content-Type": "application/json" },
+    body: JSON.stringify({ files }) });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401) throw new Error("잠김");
+  if (!r.ok) throw new Error(j.error || r.status);
+  refreshAll();                      // 서버 알림도 오지만 이 탭은 바로
+  return j;
+}
+const XBTN = { position: "absolute", top: "2px", right: "2px", border: "none", borderRadius: "3px", padding: "0 5px",
+  fontSize: "11px", lineHeight: "16px", cursor: "pointer", background: "rgba(0,0,0,0.6)", color: "#fff" };
+function confirmDeleteButton(item, onDone, onError) {
+  let armed = false, timer = null;
+  const b = el("button", { type: "button", title: "삭제", style: XBTN }, "✕");
+  const reset = () => { armed = false; b.textContent = "✕"; b.style.background = "rgba(0,0,0,0.6)"; };
+  b.addEventListener("click", async (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    if (!armed) {
+      armed = true; b.textContent = "삭제?"; b.style.background = "#b3261e";
+      clearTimeout(timer); timer = setTimeout(reset, 3000);        // 3초 안에 다시 안 누르면 취소
+      return;
+    }
+    clearTimeout(timer); reset();
+    try { const j = await deleteFiles([{ type: item.type, file: item.file }]);
+      if (j.errors?.length) throw new Error(j.errors[0].error);
+      onDone?.(); } catch (e) { onError?.(e); }
+  });
+  return b;
+}
+
 // ---------- 노드 미리보기 ----------
 function previewBox(node, minH = 40) {
   const box = el("div", { style: { width: "100%", display: "flex", flexDirection: "column", gap: "4px", alignItems: "stretch" } });
@@ -199,7 +230,14 @@ function hookLoad(nodeType, kind, opts = {}) {
             const cell = el("button", { type: "button", "data-file": e.file, style: { position: "relative", padding: "0", border: "none", background: "transparent", cursor: "pointer" },
               onclick: () => applyFile(e.file) }, img, isVideo(e.file) ? badge : "");
             cell.dataset.file = e.file;
-            grid.append(cell);
+            if (j.allow_delete !== false) {
+              const wrap = el("div", { style: { position: "relative" } }, cell,
+                confirmDeleteButton({ type: e.type || src, file: e.file }, () => { status.textContent = `삭제: ${e.file}`; },
+                  (err) => { status.textContent = "삭제 실패: " + err.message; }));
+              wrap.style.position = "relative";
+              cell.style.width = "100%";
+              grid.append(wrap);
+            } else grid.append(cell);
             fillThumb(img, e.type || src, e.file, isVideo(e.file) ? badge : null);
           }
         }
@@ -234,7 +272,11 @@ function hookLoad(nodeType, kind, opts = {}) {
     });
 
     const upBtn = button("암호화해 올리기", () => input.click());
-    const kids = [upBtn, status, input];
+    // 콤보에서 고른 파일 삭제(갤러리가 아닌 Load 노드). 한 번 더 눌러 확인.
+    const delSel = confirmDeleteButton({ get type() { return srcW?.value || "input"; }, get file() { return fileW?.value || ""; } },
+      () => { status.textContent = "삭제했어요"; }, (err) => { status.textContent = "삭제 실패: " + err.message; });
+    delSel.textContent = "🗑 고른 파일 삭제"; delSel.style.position = "static";
+    const kids = [el("div", { style: { display: "flex", gap: "4px", flexWrap: "wrap" } }, upBtn, delSel), status, input];
     if (grid) kids.push(grid);
     kids.push(preview);
     box.replaceChildren(...kids);
@@ -336,6 +378,21 @@ function renderVault(root) {
     catch (e) { if (e.message === "잠김") showLogin("잠김"); else status.textContent = "업로드 실패: " + e.message; }
     input.value = "";
   });
+  let delArmed = false, delTimer = null;
+  const delBtn = button("삭제", async () => {
+    const c = chosen();
+    if (!c.length) return (status.textContent = "먼저 파일을 고르세요");
+    if (!delArmed) {
+      delArmed = true; delBtn.textContent = `${c.length}개 삭제 확인`;
+      clearTimeout(delTimer); delTimer = setTimeout(() => { delArmed = false; delBtn.textContent = "삭제"; }, 3000);
+      return;
+    }
+    clearTimeout(delTimer); delArmed = false; delBtn.textContent = "삭제";
+    try { const j = await deleteFiles(c); sel.clear();
+      status.textContent = `삭제 ${j.ok.length}개` + (j.errors.length ? `, 실패 ${j.errors.length}개` : ""); }
+    catch (e) { status.textContent = "삭제 실패: " + e.message; }
+    await load();
+  });
   const bar = el("div", { style: { display: "flex", flexWrap: "wrap", gap: "4px" } },
     button("↻", () => load()),
     button("암호화 업로드", () => input.click()),
@@ -343,11 +400,7 @@ function renderVault(root) {
       try { await downloadZip(c, status); } catch (e) { status.textContent = "zip 실패: " + e.message; } }),
     button("목록 내보내기", () => { const c = chosen(); if (!c.length) return (status.textContent = "먼저 파일을 고르세요");
       saveBlob(new Blob([manifestOf(c)], { type: "application/json" }), "lfme-manifest.json"); status.textContent = `목록 ${c.length}개 받음(비상 복호화 CLI --manifest 용)`; }),
-    button("삭제", async () => { const c = chosen(); if (!c.length) return (status.textContent = "먼저 파일을 고르세요");
-      if (!confirm(`암호 파일 ${c.length}개를 지울까요? 되돌릴 수 없어요.`)) return;
-      const r = await api.fetchApi("/lfme/delete", { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ files: c }) });
-      const j = await r.json(); status.textContent = r.ok ? `삭제 ${j.ok.length}개` + (j.errors.length ? `, 실패 ${j.errors.length}개` : "") : "삭제 실패: " + j.error;
-      await load(); }),
+    delBtn,
     input);
   const lockBtn = button("🔒 잠그기", async () => {
     try { await api.fetchApi("/lfme/logout", { method: "POST", headers: H }); } catch (e) { /* 무시 */ }
@@ -391,9 +444,12 @@ function renderVault(root) {
         style: { width: "100%", aspectRatio: "1", objectFit: "cover", background: "var(--comfy-input-bg)", borderRadius: "3px", cursor: "pointer" },
         onclick: () => window.open(viewURL(e.type, e.file), "_blank", "noopener") });
       img.addEventListener("error", () => { img.replaceWith(el("div", { style: { width: "100%", aspectRatio: "1", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--comfy-input-bg)", fontSize: "20px" } }, isVideo(e.file) ? "🎞" : "🖼")); });
-      grid.append(el("label", { style: { display: "flex", flexDirection: "column", gap: "2px", fontSize: "11px", overflow: "hidden" } },
+      const lab = el("label", { style: { position: "relative", display: "flex", flexDirection: "column", gap: "2px", fontSize: "11px", overflow: "hidden" } },
         img, el("span", { style: { display: "flex", gap: "3px", alignItems: "center", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, cb, e.file.split("/").pop().replace(/\.lfme$/, "")),
-        el("span", { style: { opacity: 0.6 } }, fmtSize(e.size))));
+        el("span", { style: { opacity: 0.6 } }, fmtSize(e.size)));
+      if (data?.allow_delete !== false) lab.append(confirmDeleteButton(e, () => { sel.delete(k); status.textContent = `삭제: ${e.file}`; },
+        (err) => { status.textContent = "삭제 실패: " + err.message; }));
+      grid.append(lab);
     }
     const all = button("전체", () => { const on = entries.some((e) => !sel.has(e.type + "|" + e.file));
       for (const e of entries) on ? sel.set(e.type + "|" + e.file, { type: e.type, file: e.file }) : sel.delete(e.type + "|" + e.file); draw(); });

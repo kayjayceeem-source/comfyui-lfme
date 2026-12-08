@@ -81,8 +81,6 @@ def discard_setup_code() -> None:
         pass
 
 
-
-
 def state() -> dict:
     return {"key": vault.has_key(), "password": auth.password_configured()}
 
@@ -162,6 +160,11 @@ def do_setup(password: str, phrase: str | None = None) -> dict:
         return out
 
 
+def key_source() -> str | None:
+    s = vault.key_sources()
+    return "credential" if s["credential"] else ("local" if s["local"] else None)
+
+
 def credential_key_present() -> bool:
     d = vault._cred_dir()
     return bool(d) and vault._has_key_file(d)
@@ -236,4 +239,5 @@ async def status_handler(req):
         setup = False                                   # V-M2: 설치판은 웹 설정 화면 대신 keytool
     return web.json_response({"locked": not auth.session_ok(req), "configured": s["password"], "key": s["key"],
                               "setup": setup, "need_code": setup and not s["password"],
+                              "key_source": key_source(),
                               **({"setup_blocked": "credential"} if cred_only else {})}, headers=dict(auth.NO_STORE))

@@ -634,6 +634,9 @@ def announce_setup_code() -> None:
             print("[LFME] 설치판 키가 있는데 보관함 비밀번호가 없어요. 서버에서 `lfme_keytool.py set-password` 로 정하세요.",
                   file=sys.stderr, flush=True)
             return
+        w = vault.key_source_warning()
+        if w:
+            print(f"[LFME] 경고: {w}", file=sys.stderr, flush=True)
         code = firstrun.ensure_setup_code()
         if code:
             print(f"[LFME] 처음 설정 코드: {code}\n"

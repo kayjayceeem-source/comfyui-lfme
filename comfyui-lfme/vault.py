@@ -68,10 +68,19 @@ def _private_dir(d: str) -> bool:
 
 
 def _has_key_file(d: str) -> bool:
+    """이름이 맞고 '일반 파일'일 때만(V-I3: 심볼릭 링크·폴더는 키로 안 봄)."""
     try:
-        return any(n == "comfyui-lfme.key" or _KEY_RE.match(n) for n in os.listdir(d))
+        names = os.listdir(d)
     except OSError:
         return False
+    for n in names:
+        if n == "comfyui-lfme.key" or _KEY_RE.match(n):
+            try:
+                if stat.S_ISREG(os.lstat(os.path.join(d, n)).st_mode):
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def key_dir() -> str | None:
@@ -95,6 +104,49 @@ def _key_names(kid: str) -> list[str]:
     if kid == "default":
         return ["lfme.key", "comfyui-lfme.key"]
     return [f"lfme-{kid}.key"]
+
+
+def _read_master_in(d: str):
+    for name in _key_names("default"):
+        try:
+            fd = os.open(os.path.join(d, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                continue
+            return lfme.parse_master(os.read(fd, 256))
+        except Exception:
+            return None
+        finally:
+            os.close(fd)
+    return None
+
+
+def key_sources() -> dict:
+    """키 출처(비밀 아님): {"credential": 지문|None, "local": 지문|None}. 지문은 키를 되돌릴 수 없는 16자리."""
+    out = {"credential": None, "local": None}
+    c = _cred_dir()
+    if c and _has_key_file(c):
+        m = _read_master_in(c)
+        out["credential"] = lfme.fingerprint(m) if m else "?"
+    try:
+        loc = local_key_dir()
+    except RuntimeError:
+        loc = None
+    if loc and _private_dir(loc) and _has_key_file(loc):
+        m = _read_master_in(loc)
+        out["local"] = lfme.fingerprint(m) if m else "?"
+    return out
+
+
+def key_source_warning() -> str | None:
+    """V-I3: credential 키와 로컬 키가 둘 다 있고 지문이 다르면 경고 문구."""
+    s = key_sources()
+    if s["credential"] and s["local"] and s["credential"] != s["local"]:
+        return (f"systemd credential 키(지문 {s['credential']})와 로컬 키(지문 {s['local']})가 달라요. "
+                "credential 키를 씁니다. 로컬 키로 만든 파일은 credential 을 빼야 열려요.")
+    return None
 
 
 def key_ids() -> list[str]:

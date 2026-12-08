@@ -61,7 +61,7 @@ def test_vm2_cred_key_without_password_is_409_local_needs_code(N, R, fresh, tmp_
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred))
     async def t(c):
         j = await (await c.get("/lfme/auth")).json()
-        assert j["setup"] is False and j["setup_blocked"] == "credential"
+        assert j["setup"] is False and j["setup_blocked"] == "credential" and j["key_source"] == "credential"
         r = await c.post("/lfme/setup", json={"password": PW}, headers=H)
         assert r.status == 409 and "set-password" in (await r.json())["error"]
     run(R, t, login=False)
@@ -72,7 +72,7 @@ def test_vm2_cred_key_without_password_is_409_local_needs_code(N, R, fresh, tmp_
     code = F.ensure_setup_code()
     async def t2(c):
         j = await (await c.get("/lfme/auth")).json()
-        assert j["setup"] is True and j["need_code"] is True
+        assert j["setup"] is True and j["need_code"] is True and j["key_source"] == "local"
         r = await c.post("/lfme/setup", json={"password": PW}, headers=H)
         assert r.status == 403                                                   # 로컬 키만 있고 비밀번호 없음 → 코드 필요
         r = await c.post("/lfme/setup", json={"password": PW, "code": code}, headers=H)
@@ -138,5 +138,19 @@ def test_vi2_key_dir_inside_comfy_refused(N, R, tmp_path, monkeypatch):
     monkeypatch.setenv("LFME_KEY_DIR", str(N.ROOT / "input" / "k"))
     with pytest.raises(RuntimeError):
         R.auth.local_dir()
+
+
+def test_vi3_key_symlink_not_key_and_fingerprint_warning(N, R, fresh, tmp_path, monkeypatch):
+    fresh.mkdir(mode=0o700)
+    victim = tmp_path / "v"; victim.write_text(_strong().hex())
+    os.symlink(victim, fresh / "lfme.key")
+    assert sys.modules['lfmepkg.vault'].has_key() is False
+    (fresh / "lfme.key").unlink()
+    (fresh / "lfme.key").write_text(_strong().hex() + "\n"); os.chmod(fresh / "lfme.key", 0o600)
+    cred = tmp_path / "cred"; cred.mkdir()
+    (cred / "lfme.key").write_text(_strong().hex() + "\n")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred))
+    w = sys.modules['lfmepkg.vault'].key_source_warning()
+    assert w and "지문" in w
 
 

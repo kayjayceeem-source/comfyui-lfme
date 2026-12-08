@@ -46,20 +46,17 @@ def hmac_enc_file(dk: bytes, kind: str, rel: str, key) -> tuple[str, int]:
     h = hmac.new(dk, digestmod=hashlib.sha256)
     n = 0
     fd = vault.open_enc_file(kind, rel)
-    try:
-        with os.fdopen(fd, "rb", buffering=0) as fh:
-            k, r = lfme.open_reader(fh, key)
-            if k == "v1":
-                h.update(r); n = len(r)
+    with os.fdopen(fd, "rb", buffering=0) as fh:
+        k, r = lfme.open_reader(fh, key)
+        if k == "v1":
+            h.update(r); n = len(r)
+        else:
+            if r.size == 0:
+                r.chunk(0)
             else:
-                if r.size == 0:
-                    r.chunk(0)
-                else:
-                    for blk in r.iter_chunks():
-                        for pt in blk:
-                            h.update(pt); n += len(pt)
-    except OSError:
-        pass
+                for blk in r.iter_chunks():
+                    for pt in blk:
+                        h.update(pt); n += len(pt)
     return h.hexdigest(), n
 
 
@@ -176,8 +173,8 @@ def refresh(key, backfill: bool = True) -> tuple[dict, int]:
                     continue
                 try:
                     h, n = hmac_enc_file(dk, kind, rel, key)
-                except lfme.LFMEError:
-                    continue                        # 다른 키·손상: 묶지 않음
+                except (lfme.LFMEError, OSError):
+                    continue                        # 다른 키·손상·읽기 오류(I/O·삭제 경합): 묶지 않음(W-L3)
                 new[fid] = {"h": h, "size": n, "fsize": st[0], "mtime_ns": st[1]}
         if new != old:
             _save(new)

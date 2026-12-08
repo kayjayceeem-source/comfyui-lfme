@@ -305,6 +305,14 @@ def _open_parts(kind: str, rel):
         dfd = _walk_dirs(efd, parts[:-1])
     finally:
         os.close(efd)
+    # W-I1: 요청이 디스크의 실제 이름과 글자 그대로 같으면(NFD 쌍둥이 포함) 그 파일을 먼저 쓴다. 아니면 NFC 가 같은 이름.
+    leaf = rel.rsplit("/", 1)[-1] if isinstance(rel, str) else ""
+    if leaf and leaf != parts[-1]:
+        try:
+            os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
+            return dfd, leaf
+        except OSError:
+            pass
     return dfd, _disk_name(dfd, parts[-1])
 
 
@@ -352,6 +360,19 @@ def delete_enc_file(kind: str, rel) -> None:
         os.close(dfd)
 
 
+def _list_name(r: str, n: str, base: str) -> str:
+    """목록에 보일 이름: 보통 NFC. 같은 폴더에 NFC 가 같은 다른 파일(NFC/NFD 쌍둥이)이 따로 있으면 디스크의 실제 이름 그대로(W-I1)."""
+    rel = os.path.relpath(os.path.join(r, n), base)
+    want = unicodedata.normalize("NFC", n)
+    try:
+        twins = [x for x in os.listdir(r) if unicodedata.normalize("NFC", x) == want]
+    except OSError:
+        twins = [n]
+    if len(twins) > 1:
+        return rel
+    return unicodedata.normalize("NFC", rel)
+
+
 def list_enc(kind: str, prefix: str = "") -> list[dict]:
     """encrypted(/prefix) 안 파일 목록. 심볼릭 링크·숨김 파일 제외."""
     out = []
@@ -371,7 +392,7 @@ def list_enc(kind: str, prefix: str = "") -> list[dict]:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            out.append({"type": kind, "file": unicodedata.normalize("NFC", os.path.relpath(p, base)), "size": st.st_size,
+            out.append({"type": kind, "file": _list_name(r, n, base), "size": st.st_size,
                         "mtime": int(st.st_mtime), "kind": kind_of_name(n)})
     return out
 

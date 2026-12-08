@@ -154,3 +154,19 @@ def test_vi3_key_symlink_not_key_and_fingerprint_warning(N, R, fresh, tmp_path, 
     assert w and "지문" in w
 
 
+def test_vi4_foreign_session_does_not_burn_ticket(N, R):
+    from aiohttp.test_utils import TestClient, TestServer
+    import asyncio
+    from test_v2_routes import _login
+    R._ZIP_TICKETS.clear()
+    async def main():
+        async with TestClient(TestServer(R.make_app())) as a, TestClient(TestServer(R.make_app())) as b:
+            await _login(a)
+            r = await a.post("/lfme/zip", json={"files": [{"type": "input", "file": "photo.png.lfme"}], "ticket": True}, headers=H)
+            url = (await r.json())["url"]
+            b.session.cookie_jar.update_cookies({R.auth.COOKIE: R.auth.new_session("127.0.0.1")})
+            o = (await b.get(url)).status
+            m = (await a.get(url)).status
+            again = (await a.get(url)).status
+            return o, m, again
+    assert asyncio.run(main()) == (410, 200, 410)

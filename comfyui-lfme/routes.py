@@ -465,8 +465,12 @@ def _put_ticket(req, items, kid) -> str:
 
 
 def _take_ticket(req, t: str):
-    v = _ZIP_TICKETS.pop(t or "", None)
-    if not v or v[0] < time.monotonic() or v[1] != _sess_tag(req):
+    """V-I4: 표를 만든 세션일 때만 표를 꺼낸다(다른 세션이 불러도 주인 표는 남음)."""
+    v = _ZIP_TICKETS.get(t or "")
+    if not v or v[1] != _sess_tag(req):
+        return None
+    _ZIP_TICKETS.pop(t, None)
+    if v[0] < time.monotonic():
         return None
     return v[2], v[3]
 

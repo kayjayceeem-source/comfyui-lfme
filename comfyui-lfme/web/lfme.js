@@ -433,6 +433,10 @@ function renderVault(root) {
     catch (e) { status.textContent = "삭제 실패: " + e.message; }
     await load();
   });
+  const dupBtn = button("같은 파일 찾기", async () => {          // W-L4: 도는 동안 버튼 끔(연타로 요청이 쌓이지 않게)
+    dupBtn.disabled = true;
+    try { await scanDuplicates(lists, status); } finally { dupBtn.disabled = false; }
+  });
   const bar = el("div", { style: { display: "flex", flexWrap: "wrap", gap: "4px" } },
     button("↻", () => load()),
     button("암호화 업로드", () => input.click()),
@@ -441,7 +445,7 @@ function renderVault(root) {
     button("목록 내보내기", () => { const c = chosen(); if (!c.length) return (status.textContent = "먼저 파일을 고르세요");
       saveBlob(new Blob([manifestOf(c)], { type: "application/json" }), "lfme-manifest.json"); status.textContent = `목록 ${c.length}개 받음(비상 복호화 CLI --manifest 용)`; }),
     delBtn,
-    button("같은 파일 찾기", () => scanDuplicates(lists, status)),
+    dupBtn,
     input);
   const lockBtn = button("🔒 잠그기", async () => {
     try { await api.fetchApi("/lfme/logout", { method: "POST", headers: H }); } catch (e) { /* 무시 */ }

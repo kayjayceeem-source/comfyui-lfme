@@ -560,6 +560,9 @@ async def _zip_stream(req, items, key):
             _ZIP_SEM.release()
 
 
+_SCAN_GATE = threading.Lock()
+
+
 async def duplicates_handler(req):
     """POST /lfme/duplicates: 요청할 때만 같은 내용 묶음을 찾는다(색인에 없거나 바뀐 파일만 복호화해 해시). 폴링 없음."""
     if not origin_ok(req, True):
@@ -572,7 +575,13 @@ async def duplicates_handler(req):
     kid = body.get("key_id", "default") if isinstance(body, dict) else "default"
     try:
         key = await asyncio.to_thread(vault.load_key, kid)
-        res = await asyncio.to_thread(dedup.scan, key)
+        # W-L4: 스캔은 한 번에 하나만. 진행 중이면 스레드를 잡고 기다리지 않고 바로 busy(409).
+        if not _SCAN_GATE.acquire(blocking=False):
+            return _err(409, "이미 같은 파일을 찾는 중이에요. 끝나면 다시 누르세요")
+        try:
+            res = await asyncio.to_thread(dedup.scan, key)
+        finally:
+            _SCAN_GATE.release()
     except RuntimeError as e:
         return _err(422, str(e))
     return web.json_response(res, headers=_hdr())

@@ -378,7 +378,8 @@ def _load_pw_text() -> str | None:
 
 
 def password_configured() -> bool:
-    return _load_pw_text() is not None
+    """비밀번호 파일이 '있으면' 설정됨(V-L1: 못 읽는 파일·심볼릭 링크도 있음으로 보고 닫힌 실패 — 로그인은 실패하고 설정도 안 열림)."""
+    return os.path.lexists(password_path())
 
 
 # ---------- sessions / rate limit ----------

@@ -80,3 +80,17 @@ def test_vm2_cred_key_without_password_is_409_local_needs_code(N, R, fresh, tmp_
     run(R, t2, login=False)
 
 
+@pytest.mark.parametrize("how", ["chmod000", "symlink"])
+def test_vl1_unreadable_password_is_configured(N, R, fresh, tmp_path, monkeypatch, how):
+    pf = tmp_path / "pw" / "route-password"
+    pf.parent.mkdir()
+    R.auth.write_password_file(str(pf), PW, scrypt_n=2 ** 14)
+    if how == "chmod000":
+        os.chmod(pf, 0)
+    else:
+        os.replace(pf, pf.parent / "real")
+        os.symlink(pf.parent / "real", pf)
+    monkeypatch.setenv("LFME_PASSWORD_FILE", str(pf))
+    assert R.auth.password_configured() is True
+
+

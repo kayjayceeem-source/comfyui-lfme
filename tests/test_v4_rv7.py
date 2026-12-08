@@ -52,3 +52,16 @@ def test_x_l1_zip_semaphore_released_after_two_disconnects(N, R, monkeypatch):
     assert after == start
     assert st == 200 and magic == b"PK"
     assert R._ZIP_SEM._value == start
+
+
+def test_x_i2_node_save_prefix_replaces_invisible_chars(N):
+    f = N.nodes._check_prefix if hasattr(N, "nodes") else None
+    if f is None:
+        import sys
+        f = sys.modules["lfmepkg.nodes"]._check_prefix
+    for ch in ("\u200b", "\u200d", "\ufeff", "\u2028"):
+        assert f("a" + ch + "b") == "a_b"
+    assert f("사진 한글😀") == "사진 한글😀"
+    for bad in ("../x", "a/b", ".x", ""):
+        with pytest.raises(ValueError):
+            f(bad)

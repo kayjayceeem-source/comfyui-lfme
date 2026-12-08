@@ -200,3 +200,10 @@ def test_changed_event_on_store_save_delete(N, R, monkeypatch):
     run(R, t)
     assert sent[-1] == ("lfme.changed", {"type": "delete"})
     assert all("file" not in d and "name" not in d for _, d in sent)          # 이름은 안 보냄
+
+
+def test_first_save_creates_missing_output_root(N, monkeypatch, tmp_path):
+    out = tmp_path / "fresh-output"
+    monkeypatch.setattr(N.folder_paths, "get_output_directory", lambda: str(out))
+    rel = N._save_sealed(io.BytesIO(b"x" * 10), 10, "fresh", ".png", N.load_key("test"), "comfyui", "media")
+    assert (out / rel).exists()

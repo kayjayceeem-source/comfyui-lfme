@@ -186,6 +186,8 @@ def split_rel(name) -> list[str]:
 def open_enc_dir(kind: str, create: bool = False) -> int:
     """<root>/encrypted 폴더 fd. encrypted 자체가 심볼릭 링크면 거부."""
     base = os.path.realpath(root_of(kind))
+    if create:
+        os.makedirs(base, exist_ok=True)       # 새 설치: ComfyUI 가 output/ 을 아직 안 만들었어도 첫 저장이 되게
     rfd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         if create:

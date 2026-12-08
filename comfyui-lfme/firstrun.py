@@ -232,7 +232,11 @@ async def status_handler(req):
     g = auth.gate_public(req, False)
     if g is not None:
         return g
-    s = state()
+    try:
+        s = state()
+    except RuntimeError as e:                           # W-I9: LFME_KEY_DIR 가 ComfyUI 폴더 안(V-I2) 등 → 500 대신 422 + 이유(비밀 없음)
+        return web.json_response({"error": str(e), "locked": True, "configured": False, "key": False, "setup": False},
+                                 status=422, headers=dict(auth.NO_STORE))
     setup = not (s["key"] and s["password"])
     cred_only = credential_key_present() and not s["password"]
     if cred_only:

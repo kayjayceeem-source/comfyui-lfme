@@ -153,8 +153,10 @@ def record(kind: str, rel: str, h: str, size: int) -> None:
 def forget(kind: str, rel: str) -> None:
     with _LOCK:
         entries = _load()
-        rel = unicodedata.normalize("NFC", rel)          # W-I4: NFD 이름으로 지워도 NFC 색인 항목을 찾음
-        if entries.pop(_id(kind, rel), None) is not None:
+        fid = _id(kind, rel)                              # X-I1: 실제로 지운 이름 먼저
+        if fid not in entries:
+            fid = _id(kind, unicodedata.normalize("NFC", rel))   # W-I4: 없으면 NFC 이름으로(단독 NFD 파일은 색인에 NFC 로 있음)
+        if entries.pop(fid, None) is not None:
             _save(entries)
 
 

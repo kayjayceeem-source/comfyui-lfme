@@ -351,7 +351,9 @@ def delete_enc_file(kind: str, rel) -> None:
         os.unlink(leaf, dir_fd=dfd)
         from . import dedup
         try:
-            dedup.forget(kind, rel)
+            # X-I1: 색인은 목록(list_enc)의 이름으로 쌓인다 — 실제로 지운 디스크 이름(leaf)을 넘긴다(NFC/NFD 쌍둥이에서 남은 쪽 항목을 지우지 않게)
+            parent = rel.rsplit("/", 1)[0] + "/" if isinstance(rel, str) and "/" in rel else ""
+            dedup.forget(kind, parent + leaf)
         except Exception:
             pass
     except FileNotFoundError:

@@ -562,8 +562,9 @@ def write_encrypted(dfd: int, name: str, src, size: int, key, owner=lfme.DEFAULT
         raise
 
 
-def store_upload(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep"):
-    """메모리 평문 → input/encrypted/<kind>/<이름>.lfme. 반환 = encrypted 기준 상대 경로."""
+def store_upload(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep", index: bool = True, h: str | None = None):
+    """메모리 평문 → input/encrypted/<kind>/<이름>.lfme. 반환 = encrypted 기준 상대 경로.
+    index=False: 같은 내용 찾기 색인에 기록하지 않음. h: 이미 계산한 평문 HMAC(없으면 여기서 계산)."""
     if kind not in KINDS:
         raise ValueError("사진·영상만 받아요")
     n = safe_name(name)
@@ -571,27 +572,38 @@ def store_upload(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep
         n = secrets.token_hex(8) + ("." + inner_ext(n) if inner_ext(n) else "")
     from . import dedup
     rel = _store_new(mem, n, kind, key)
-    try:
-        dedup.record("input", rel, dedup.hmac_mem(dedup.dedup_key(key), mem), mem.size())
-    except Exception:
-        pass                               # 색인 문제로 업로드를 막지 않음
+    if index:
+        try:
+            dedup.record("input", rel, h if h is not None else dedup.hmac_mem(dedup.dedup_key(key), mem), mem.size())
+        except Exception:
+            pass                           # 색인 문제로 업로드를 막지 않음
     return rel
 
 
+def dedup_upload_on() -> bool:
+    return os.environ.get("LFME_DEDUP_UPLOAD", "1").strip().lower() not in ("0", "off", "no", "false")
+
+
 def store_upload_dedup(mem: MemFile, name: str, kind: str, key, name_mode: str = "keep") -> tuple:
-    """웹 업로드: 저장 전에 같은 내용을 확인. 이미 있으면 저장하지 않고 (기존 파일, 같은 내용 목록), 없으면 (새 경로, [])."""
+    """웹 업로드: 저장 전에 같은 내용을 확인. 이미 있으면 저장하지 않고 (기존 파일, 같은 내용 목록), 없으면 (새 경로, []).
+    W-I5: LFME_DEDUP_UPLOAD=0 이면 해시·색인 확인·색인 기록을 모두 건너뛰고 그냥 저장한다."""
     from . import dedup
+    if kind not in KINDS:
+        raise ValueError("사진·영상만 받아요")
+    if not dedup_upload_on():
+        return store_upload(mem, name, kind, key, name_mode, index=False), []
     with dedup._LOCK:                      # 확인 → 저장 → 색인 기록을 한 번에(동시에 같은 내용이 두 번 저장되지 않게)
+        h = None
         try:
-            h = dedup.hmac_mem(dedup.dedup_key(key), mem)
+            h = dedup.hmac_mem(dedup.dedup_key(key), mem)        # 한 번만 계산해 색인 기록에도 씀
             dedup.before_upload()
             same = dedup.find_same(h, mem.size())
             same.sort(key=lambda x: x["type"] != "input")       # 보관함(input) 쪽을 먼저
         except Exception:
             same = []
-        if same and os.environ.get("LFME_DEDUP_UPLOAD", "1").strip().lower() not in ("0", "off", "no", "false"):
+        if same:
             return same[0]["file"], same
-        return store_upload(mem, name, kind, key, name_mode), []
+        return store_upload(mem, name, kind, key, name_mode, h=h), []
 
 
 def _store_new(mem: MemFile, n: str, kind: str, key) -> str:

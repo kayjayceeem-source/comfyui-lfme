@@ -12,6 +12,7 @@ import hmac
 import json
 import os
 import stat
+import tempfile
 import threading
 
 from . import auth, lfme, vault
@@ -92,11 +93,18 @@ def _save(entries: dict) -> None:
     os.makedirs(d, mode=0o700, exist_ok=True)
     key = vault.load_key("default")
     blob = lfme.seal(json.dumps({"v": 1, "files": entries}, ensure_ascii=False).encode(), key)
-    tmp = os.path.join(d, f".{INDEX_NAME}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(blob)
-    os.replace(tmp, os.path.join(d, INDEX_NAME))
+    fd, tmp = tempfile.mkstemp(prefix=f".{INDEX_NAME}.", suffix=".tmp", dir=d)   # W-L2: 무작위 이름(옛 임시 파일이 남아 있어도 충돌 없음)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        os.replace(tmp, os.path.join(d, INDEX_NAME))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     _CACHE.pop(index_path(), None)
 
 

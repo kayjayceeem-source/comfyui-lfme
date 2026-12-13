@@ -96,6 +96,28 @@ def _content_disposition(kind: str, name: str) -> str:
     return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
+# 받는 쪽(브라우저)이 스크롤·사진 넘김·영상 Range 요청으로 중간에 끊으면 aiohttp 가
+# ConnectionResetError 또는 ConnectionError("Connection lost") 를 올린다. 고장이 아니므로 조용히 멈춘다.
+CLIENT_GONE = (ConnectionError,)          # ConnectionResetError·BrokenPipeError 도 ConnectionError 의 하위 클래스
+
+
+async def _send(resp, data: bytes) -> bool:
+    """조각 하나를 보낸다. 받는 쪽이 이미 끊었으면 False(호출한 쪽이 더 읽지 않고 멈춤)."""
+    try:
+        await resp.write(data)
+        return True
+    except CLIENT_GONE:
+        return False
+
+
+async def _finish(resp) -> None:
+    """응답 끝을 알린다. 받는 쪽이 끊었으면 그냥 둔다."""
+    try:
+        await resp.write_eof()
+    except CLIENT_GONE:
+        pass
+
+
 async def list_handler(req):
     if not origin_ok(req, False):
         return _err(403, "다른 출처 요청은 막혀 있어요")
@@ -235,15 +257,20 @@ async def view_handler(req):
         resp = web.StreamResponse(status=206 if rng else 200, headers=h)
         resp.content_length = max(0, e - s + 1) if size else 0
         await resp.prepare(req)
-        if first:
-            await resp.write(first)
-        while gen is not None:
-            b = await asyncio.to_thread(nxt)
-            if not b:
-                break
-            await resp.write(b)
-        await resp.write_eof()
-        return resp
+        try:
+            if first and not await _send(resp, first):
+                return resp
+            while gen is not None:
+                b = await asyncio.to_thread(nxt)
+                if not b:
+                    break
+                if not await _send(resp, b):
+                    return resp       # 끊긴 뒤로는 다음 조각을 복호화하지 않음
+            await _finish(resp)
+            return resp
+        finally:
+            if gen is not None:
+                gen.close()           # 중간에 멈춰도 생성기(와 그 안의 읽기)를 바로 정리
     except (lfme.LFMEError, RuntimeError) as e:
         if "resp" in locals() and resp.prepared:
             raise          # 이미 보낸 뒤면 연결을 끊음(검증 안 된 평문은 보내지 않음)
@@ -546,24 +573,34 @@ async def _zip_stream(req, items, key):
             "Content-Disposition": f'attachment; filename="lfme-{time.strftime("%Y%m%d-%H%M%S")}.zip"'}))
         await resp.prepare(req)
         th.start()
+        gone = False
+        cancelled = False
         try:
             while True:
                 b = await asyncio.to_thread(q.get)
                 if b is None:
                     break
-                await resp.write(b)
-        except (ConnectionResetError, asyncio.CancelledError):
+                if not await _send(resp, b):
+                    gone = True
+                    break
+        except ConnectionResetError:
+            gone = True                   # q.get 대기 중 등에 올라온 끊김도 같게 처리
+        except asyncio.CancelledError:
+            gone = cancelled = True
+        if gone:
             stop.set()                    # 받는 쪽이 끊으면 남은 파일을 복호화하지 않고 바로 멈춤
             while th.is_alive():
                 try:
                     q.get_nowait()
                 except queue.Empty:
                     await asyncio.sleep(0.01)
-            raise
+            if cancelled:
+                raise asyncio.CancelledError
+            return resp                   # 정상 끊김이라 오류 기록 없이 끝냄
         if err:
             # 중간 실패: zip 을 끝내지 않고 연결을 끊는다(받은 쪽에서 깨진 zip 으로 보임)
             raise ConnectionResetError("zip 중단: " + str(err[0])[:100])
-        await resp.write_eof()
+        await _finish(resp)
         return resp
     finally:
         if got:

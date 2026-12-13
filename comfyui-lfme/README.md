@@ -1,8 +1,137 @@
 # comfyui-lfme — 암호화 미디어 노드 (LFMEv2)
 
-ComfyUI 에서 사진·영상을 **암호문(.lfme)으로만 디스크에 두고**, 워크플로 안에서는 메모리에서 풀어 쓰는 노드 묶음이다.
-LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediacrypt.py` 와 비트 단위로 같다(`lfme.py`).
-목표: ComfyUI 서버가 털려도 디스크의 미디어는 암호문이라, 꺼내려면 키(systemd credential)까지 따로 뚫어야 한다.
+## LFME 가 뭔가요?
+LFME 는 ComfyUI 에서 사진·영상을 **암호화된 파일(.lfme)** 로만 디스크에 두게 해 주는 노드 묶음입니다.
+워크플로를 실행할 때는 메모리 안에서만 풀어서 쓰고, 결과도 다시 암호화해서 저장합니다.
+그래서 디스크나 백업에서 파일만 가져가도 내용을 볼 수 없습니다.
+
+## 처음 설정과 보관함 열기
+1. ComfyUI 왼쪽 사이드바에서 **'암호화 보관함'** 탭을 엽니다.
+2. 처음이라면 **'처음 설정'** 화면이 나옵니다.
+   - ComfyUI 를 켤 때 콘솔(서비스라면 로그)에 찍히는 **1회용 설정 코드**를 넣습니다. 다른 사람이 먼저 설정하지 못하게 하는 장치입니다.
+   - **보관함 비밀번호**(12자 이상)를 두 번 넣고 '설정하기'를 누릅니다.
+   - 새 키가 만들어지면 **복구 문구**가 이 화면에 한 번만 보입니다. 종이에 적어 안전한 곳에 두세요. 문구를 잃으면 파일을 열 수 없습니다.
+3. 다음부터는 보관함 탭에서 비밀번호를 넣으면 열립니다. 한동안 쓰지 않으면 다시 잠깁니다.
+4. **LFME 노드가 들어 있는 워크플로는 보관함을 연 뒤에만 실행됩니다.** 잠겨 있으면 "먼저 로그인한 뒤 다시 실행하세요" 안내가 나옵니다.
+
+보관함 탭에서는 암호화 업로드, 미리보기, 여러 파일 zip 받기, 삭제를 할 수 있습니다.
+
+## 노드 하나씩 보기 (카테고리 LFME)
+모든 노드의 카테고리는 **LFME** 입니다. 대부분의 노드에는 고급 선택 입력 **key_id**(키 고르기, 보통 default), **owner**·**asset**(문맥 값, 보통 그대로)이 있습니다.
+
+### Load encrypted photo (LFMEv2)
+- **하는 일**: 암호화된 사진 하나를 메모리에서 풀어 불러옵니다.
+- **입력**: file(사진 고르기), key_id / 선택: source(input 또는 output), decoder(auto|pil, 고급), owner, asset
+- **출력**: image, mask, width, height, path
+- **이럴 때**: 코어 Load Image 대신 씁니다.
+
+### Load encrypted image (gallery, LFMEv2)
+- **하는 일**: Load encrypted photo 와 같지만, 노드 안에서 **썸네일 격자**로 사진을 고릅니다.
+- **입력·출력**: Load encrypted photo 와 같습니다.
+- **이럴 때**: 사진이 많아서 그림으로 보고 고르고 싶을 때.
+
+### Load encrypted video (LFMEv2)
+- **하는 일**: 암호화된 영상(mp4/mov/m4v/mkv/webm/avi, 움직이는 gif/webp)을 메모리에서 풀어 불러옵니다.
+- **입력**: file, key_id, frame_load_cap(0 = 전부), skip_first_frames / 선택: source, decode_frames(auto|on|off), decoder(auto|core|ffmpeg, 고급), start_time(초), duration(초, 0 = 끝까지), owner, asset
+- **출력**: images, audio, fps, frame_count, video, mask, width, height, video_info, path
+- **이럴 때**: 코어 Load Video 대신 씁니다. start_time·duration 으로 불러오면서 바로 자를 수 있습니다.
+
+### Load encrypted video (gallery, LFMEv2)
+- **하는 일**: Load encrypted video 와 같지만, **첫 장면 썸네일과 길이**가 보이는 격자로 고릅니다.
+- **입력·출력**: Load encrypted video 와 같습니다.
+
+### Load encrypted batch (LFMEv2)
+- **하는 일**: 여러 암호화 파일을 한 번에 불러옵니다.
+- **입력**: source(output|input), kind(image|video), pattern(이름 규칙, 예: image/*), key_id, max_files(기본 64) / 선택: files(줄마다 파일 하나, 있으면 pattern 무시), frame_load_cap, export_manifest(비상 복호화용 목록 저장), owner, asset
+- **출력**(목록): images, masks, audio, fps, files + manifest
+- **이럴 때**: 폴더 안 파일 여러 개를 한꺼번에 처리할 때.
+
+### Upload files (memory only, LFMEv2)
+- **하는 일**: 노드의 위젯으로 여러 파일을 올립니다. 파일은 **서버 메모리에만** 잠시 있고 디스크에 평문으로 남지 않습니다.
+- **입력**: 업로드 위젯(staged 값은 위젯이 채움, 직접 고치지 않음)
+- **출력**: uploads (LFME_UPLOADS)
+- **이럴 때**: Encrypt uploads 와 이어 새 파일을 암호화해 넣을 때.
+
+### Encrypt uploads (LFMEv2)
+- **하는 일**: Upload files 로 올린 파일을 암호화해 저장합니다. 사진은 input/encrypted/image/, 영상은 input/encrypted/video/ 에 들어갑니다.
+- **입력**: uploads, key_id, name_mode(keep|random — random 은 파일 이름을 무작위로 바꿈)
+- **출력**: files (저장된 파일 목록)
+- **이럴 때**: 밖에서 받은 사진·영상을 보관함에 넣을 때.
+
+### Save photo (encrypted, LFMEv2)
+- **하는 일**: 사진을 암호화해 output/encrypted/ 에 저장합니다. 사진 한 장마다 파일 하나입니다.
+- **입력**: images, filename_prefix, format(png|webp|jpg), quality, key_id / 선택: mask(png/webp 투명도), owner, asset
+- **출력**: files (저장된 경로)
+- **이럴 때**: 코어 Save Image 대신 씁니다.
+
+### Save video (encrypted, LFMEv2)
+- **하는 일**: 영상을 암호화해 output/encrypted/ 에 저장합니다.
+- **입력**: fps, filename_prefix, crf(낮을수록 고화질), key_id / 선택: video(코어 VIDEO) 또는 images(+audio), format(mp4|mp4-h265|webm|mov|gif|webp), owner, asset
+- **출력**: file
+- **이럴 때**: 코어 Save Video 대신 씁니다. mp4/mov 는 가능하면 다시 인코딩하지 않습니다.
+
+### Create Video (LFMEv2)
+- **하는 일**: 코어 Create Video 와 같이 사진 묶음으로 영상(VIDEO)을 만듭니다. 영상은 메모리에만 있고, 노드 미리보기만 암호화해서 temp/encrypted 에 둡니다.
+- **입력**: images, fps / 선택: audio, bit_depth(auto|8|10), color_space(sRGB|HDR|HDR PQ), chroma_subsampling(auto|444|422|420|none), codec(고급), key_id, owner, asset
+- **출력**: video
+- **이럴 때**: 코어 Create Video 대신 씁니다.
+
+### Preview image (encrypted, LFMEv2)
+- **하는 일**: 코어 Preview Image 대신 사진을 노드 안에서 보여 줍니다. 미리보기는 암호화해서 temp/encrypted 에만 둡니다.
+- **입력**: images / 선택: key_id, owner, asset
+- **출력**: images (그대로 다음 노드로)
+
+### Preview video (encrypted, LFMEv2)
+- **하는 일**: 영상을 노드 안에서 미리 봅니다. 미리보기는 암호화해서 temp/encrypted 에만 둡니다.
+- **입력**(선택): video 또는 images(+audio, fps), key_id, owner, asset
+- **출력**: video
+
+## 간단한 예시 워크플로
+1. **올리기**: 보관함 탭의 '암호화 업로드', 또는 Upload files (memory only) → Encrypt uploads
+2. **불러오기**: Load encrypted image (gallery) 또는 Load encrypted video (gallery)
+3. **처리**: 평소 쓰던 처리 노드(업스케일, 보정 등)를 연결합니다.
+4. **보기·저장**: Preview image/video (encrypted) 로 보고, Save photo/video (encrypted) 로 저장합니다.
+
+> ⚠ **주의**: 코어 **Preview Image / Save Image / Save Video** 나 VHS Video Combine 을 연결하면 그 노드가 **temp/ 나 output/ 에 평문**을 남깁니다. 그러면 보관함을 잠가도 평문을 꺼낼 수 있습니다. LFME 노드의 결과가 이런 노드로 이어지면 실행할 때 "LFME 보안 경고"가 뜹니다(실행은 막지 않음). 보기·저장은 LFME 의 Preview/Save 노드를 쓰세요.
+> ComfyUI 기본 업로드 버튼(Load Image 의 upload)도 input/ 에 평문을 남깁니다.
+
+## 업로드 크기 제한
+| 환경 변수 | 기본값 | 뜻 |
+|---|---|---|
+| LFME_UPLOAD_MAX_MB | 512 | 올리는 파일 하나 |
+| LFME_STAGE_MAX_MB | 2048 | Upload files 가 메모리에 잠시 둘 수 있는 총량 |
+| LFME_UPLOAD_MAX_FILES | 500 | 한 번에 올리는 파일 수 |
+| LFME_ZIP_MAX_MB | 4096 | zip 받기 한 번의 총 크기 |
+
+제한은 있습니다. 큰 영상을 다루려고 늘리려면 systemd drop-in 에 적습니다. 예를 들어 파일 하나를 2GB 까지 허용하려면:
+
+```
+sudo mkdir -p /etc/systemd/system/comfyui.service.d
+printf '[Service]\nEnvironment=LFME_UPLOAD_MAX_MB=2048\n' | sudo tee /etc/systemd/system/comfyui.service.d/lfme-limits.conf
+sudo systemctl daemon-reload
+sudo systemctl restart comfyui
+```
+
+- 다른 값도 같은 파일에 `Environment=이름=값` 줄을 더하면 됩니다.
+- 메모리에 올린 파일을 잠시 들고 있으므로, 값을 너무 키우면 메모리를 많이 씁니다. 필요한 만큼만 올리세요.
+- 되돌리려면 그 파일을 지우고 daemon-reload 와 재시작을 합니다.
+
+## 자주 묻는 질문
+**Q. 로그에 `BrokenPipeError: [Errno 32] Broken pipe` 나 `ConnectionError: Connection lost` 가 길게 찍혀요.**
+A. 브라우저가 사진·영상을 보다가 다른 것으로 넘기거나, 영상 재생기가 필요한 부분만 받고 연결을 끊은 것입니다. 고장이 아니고 결과에도 영향이 없습니다. 이 패치부터는 이런 끊김을 오류로 기록하지 않고 조용히 멈춥니다.
+
+**Q. LFME 노드를 실행하면 "먼저 로그인한 뒤 다시 실행하세요" 가 나와요.**
+A. 왼쪽 '암호화 보관함' 탭에서 비밀번호로 연 뒤 다시 실행하세요.
+
+**Q. 큰 파일을 올리면 실패해요.**
+A. 위 '업로드 크기 제한'을 확인하세요. 파일 하나는 기본 512MB 까지입니다.
+
+**Q. 복구 문구를 잃어버리면요?**
+A. 키가 있는 동안은 괜찮지만, 키까지 없어지면 .lfme 파일을 다시 열 수 없습니다. 문구는 종이에 적어 안전한 곳에 두세요.
+
+---
+
+# 기술 참고 (설치·구조)
 
 ## 설치·업데이트 (install.sh 없이)
 1. **설치**: `custom_nodes` 에서 `git clone https://github.com/kayjayceeem-source/comfyui-lfme` 한 뒤 저장소 안 `comfyui-lfme/` 를 `custom_nodes/comfyui-lfme` 로 두거나, 업데이트 zip 을 `custom_nodes` 에서 `unzip` → ComfyUI 재시작.
@@ -150,8 +279,8 @@ LF 서버·API·로그인은 쓰지 않는다. 형식은 LF v2.36.1 `core/mediac
 | LFME_MANIFEST_DIR | Comfy 루트/lfme-manifests | manifest 저장 폴더. `--isolate` 설치는 `/var/lib/comfyui/lfme-manifests`(comfyui 가 쓸 수 있는 곳)로 설정(C-I2) |
 | LFME_MAX_IMAGE_FRAMES | 300 | 움직이는 이미지 프레임 |
 | LFME_MAX_BATCH_FILES | 500 | 대량 로드 파일 수 |
-| LFME_UPLOAD_MAX_MB / LFME_UPLOAD_MAX_FILES | 4096 / 500 | 업로드 파일 하나 / 한 번에 |
-| LFME_STAGE_MAX_MB / LFME_STAGE_TTL_S | 8192 / 3600 | 메모리 보관 총량 / 수명 |
+| LFME_UPLOAD_MAX_MB / LFME_UPLOAD_MAX_FILES | 512 / 500 | 업로드 파일 하나 / 한 번에 |
+| LFME_STAGE_MAX_MB / LFME_STAGE_TTL_S | 2048 / 3600 | 메모리 보관 총량 / 수명 |
 | LFME_ZIP_MAX_FILES / LFME_ZIP_MAX_MB | 500 / 4096 | zip 한 번 |
 | LFME_THUMB_MAX_VIDEO_MB | 1024 | 영상 썸네일을 만들 최대 크기 |
 | LFME_V1_MAX_MB | 16 | 예전 v1 파일(통째 검증) |

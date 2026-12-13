@@ -270,7 +270,10 @@ async def view_handler(req):
             return resp
         finally:
             if gen is not None:
-                gen.close()           # 중간에 멈춰도 생성기(와 그 안의 읽기)를 바로 정리
+                try:
+                    gen.close()       # 중간에 멈춰도 생성기(와 그 안의 읽기)를 바로 정리
+                except ValueError:
+                    pass              # AB-L1: to_thread(nxt) 도중 취소되면 스레드가 아직 gen 을 돌리는 중 → 닫기는 스레드가 끝난 뒤 GC 에 맡김
     except (lfme.LFMEError, RuntimeError) as e:
         if "resp" in locals() and resp.prepared:
             raise          # 이미 보낸 뒤면 연결을 끊음(검증 안 된 평문은 보내지 않음)
@@ -574,7 +577,7 @@ async def _zip_stream(req, items, key):
         await resp.prepare(req)
         th.start()
         gone = False
-        cancelled = False
+        cancel_exc = None
         try:
             while True:
                 b = await asyncio.to_thread(q.get)
@@ -585,8 +588,9 @@ async def _zip_stream(req, items, key):
                     break
         except ConnectionResetError:
             gone = True                   # q.get 대기 중 등에 올라온 끊김도 같게 처리
-        except asyncio.CancelledError:
-            gone = cancelled = True
+        except asyncio.CancelledError as e:
+            gone = True
+            cancel_exc = e                # AB-I2: 원래 취소 예외를 그대로 다시 올림
         if gone:
             stop.set()                    # 받는 쪽이 끊으면 남은 파일을 복호화하지 않고 바로 멈춤
             while th.is_alive():
@@ -594,8 +598,8 @@ async def _zip_stream(req, items, key):
                     q.get_nowait()
                 except queue.Empty:
                     await asyncio.sleep(0.01)
-            if cancelled:
-                raise asyncio.CancelledError
+            if cancel_exc is not None:
+                raise cancel_exc
             return resp                   # 정상 끊김이라 오류 기록 없이 끝냄
         if err:
             # 중간 실패: zip 을 끝내지 않고 연결을 끊는다(받은 쪽에서 깨진 zip 으로 보임)

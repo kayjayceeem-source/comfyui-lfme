@@ -137,15 +137,79 @@ def _thumb_cmd(exe: str, path: str, decoder: str | None = None, pick: bool = Fal
             "-frames:v", "1", "-vf", vf, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "pipe:1"]
 
 
-def _run_thumb(cmd: list[str], fd: int, deadline: float):
+class _ThumbAborted(Exception):
+    """요청한 브라우저가 끊겨 썸네일 작업을 그만둠(L1)."""
+
+
+class _ThumbCancel:
+    """요청 하나의 취소 표시. 핸들러(이벤트 루프)가 켜고, 썸네일 스레드가 읽는다.
+    실행 중인 ffmpeg 를 바로 끝낼 수 있게 자식 프로세스를 기억해 둔다."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._proc = None
+
+    def cancelled(self) -> bool:
+        return self.event.is_set()
+
+    def cancel(self) -> None:
+        self.event.set()
+        with self._lock:
+            proc = self._proc
+        if proc is not None:
+            _kill_child(proc)
+
+    def attach(self, proc) -> None:
+        with self._lock:
+            self._proc = proc
+            already = self.event.is_set()     # 띄우는 사이에 취소됐으면 여기서 끝냄
+        if already:
+            _kill_child(proc)
+
+    def detach(self, proc) -> None:
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+
+
+def _kill_child(proc) -> None:
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+def _run_thumb(cmd: list[str], fd: int, deadline: float, cancel: _ThumbCancel | None = None):
     import subprocess
     left = deadline - time.monotonic()
     if left <= 1:
         return None
+    if cancel is not None and cancel.cancelled():
+        raise _ThumbAborted()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            pass_fds=(fd,), env=N._child_env())
+    if cancel is not None:
+        cancel.attach(proc)
     try:
-        return subprocess.run(cmd, capture_output=True, pass_fds=(fd,), timeout=left, env=N._child_env())
-    except subprocess.TimeoutExpired:
-        return None
+        try:
+            out, err = proc.communicate(timeout=left)
+        except subprocess.TimeoutExpired:
+            _kill_child(proc)
+            proc.communicate()
+            if cancel is not None and cancel.cancelled():
+                raise _ThumbAborted()
+            return None
+    finally:
+        if cancel is not None:
+            cancel.detach(proc)
+        if proc.poll() is None:          # 예외로 빠져나가도 자식을 남기지 않음
+            _kill_child(proc)
+            proc.wait()
+    if cancel is not None and cancel.cancelled():
+        raise _ThumbAborted()            # 끊긴 요청의 실패를 재시도 이유로 쓰지 않음
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def _frame_is_dark(jpg: bytes) -> bool:
@@ -160,7 +224,7 @@ def _frame_is_dark(jpg: bytes) -> bool:
         return False
 
 
-def _video_thumb(m) -> bytes:
+def _video_thumb(m, cancel: _ThumbCancel | None = None) -> bytes:
     """메모리 평문 영상 → 썸네일 JPEG. 순서: 기본 디코더 첫 프레임 → (실패 시) libdav1d → (그래도 실패 시) /usr/bin/ffmpeg+libdav1d.
     성공했지만 거의 검은 프레임이면 대표 프레임을 한 번 더 골라 덜 검은 쪽을 쓴다. 전체 60초 안에 끝낸다. 평문은 메모리(memfd)에만."""
     deadline = time.monotonic() + 60
@@ -168,7 +232,7 @@ def _video_thumb(m) -> bytes:
     tries = [(exe, None)]
     last = None
     for decoder_exe, decoder in tries:
-        r = _run_thumb(_thumb_cmd(decoder_exe, m.path, decoder), m.fd, deadline)
+        r = _run_thumb(_thumb_cmd(decoder_exe, m.path, decoder), m.fd, deadline, cancel)
         if r is not None and r.returncode == 0 and r.stdout:
             break
         last = r
@@ -180,7 +244,7 @@ def _video_thumb(m) -> bytes:
         if os.path.realpath(exe) != "/usr/bin/ffmpeg" and os.access("/usr/bin/ffmpeg", os.X_OK):
             fallbacks.append(("/usr/bin/ffmpeg", "libdav1d"))
         for decoder_exe, decoder in fallbacks:
-            r = _run_thumb(_thumb_cmd(decoder_exe, m.path, decoder), m.fd, deadline)
+            r = _run_thumb(_thumb_cmd(decoder_exe, m.path, decoder), m.fd, deadline, cancel)
             if r is not None and r.returncode == 0 and r.stdout:
                 exe = decoder_exe
                 break
@@ -189,53 +253,80 @@ def _video_thumb(m) -> bytes:
             raise RuntimeError(f"썸네일 실패: {why}")
     data = r.stdout
     if _frame_is_dark(data):
-        alt = _run_thumb(_thumb_cmd(exe, m.path, None, pick=True), m.fd, deadline)
+        alt = _run_thumb(_thumb_cmd(exe, m.path, None, pick=True), m.fd, deadline, cancel)
         if alt is not None and alt.returncode == 0 and alt.stdout and not _frame_is_dark(alt.stdout):
             data = alt.stdout
     return data
 
 
-def _thumb(kind, f, kid, owner, asset) -> bytes:
+def _take_thumb_slot(cancel: _ThumbCancel | None) -> bool:
+    """썸네일 자리를 잡는다. 기다리는 동안 요청이 끊기면 잡지 않고 False."""
+    if cancel is None:
+        _THUMB_SEM.acquire()
+        return True
+    while not cancel.cancelled():
+        if _THUMB_SEM.acquire(timeout=0.1):
+            if cancel.cancelled():
+                _THUMB_SEM.release()
+                return False
+            return True
+    return False
+
+
+def _thumb(kind, f, kid, owner, asset, cancel: _ThumbCancel | None = None):
+    """썸네일 (JPEG, 길이). 요청이 끊겨 cancel 이 켜지면 하던 일을 멈추고 None."""
+    if not _take_thumb_slot(cancel):
+        return None
+    try:
+        return _thumb_locked(kind, f, kid, owner, asset, cancel)
+    except _ThumbAborted:
+        return None
+    finally:
+        _THUMB_SEM.release()
+
+
+def _thumb_locked(kind, f, kid, owner, asset, cancel):
     from PIL import Image
-    with _THUMB_SEM:
-        fd = vault.open_enc_file(kind, f)
-        try:
-            key = vault.load_key(kid)
-            k = vault.kind_of_name(f)
-            if k == "video":
-                with os.fdopen(os.dup(fd), "rb", buffering=0) as fh:
-                    if lfme.plain_size(fh) > THUMB_MAX_VIDEO:
-                        raise ValueError("영상이 커서 썸네일을 만들지 않아요")
-                with vault.decrypt_fd_to_mem(fd, key, owner, asset) as m:
-                    data = _video_thumb(m)
+    fd = vault.open_enc_file(kind, f)
+    try:
+        key = vault.load_key(kid)
+        k = vault.kind_of_name(f)
+        if k == "video":
+            with os.fdopen(os.dup(fd), "rb", buffering=0) as fh:
+                if lfme.plain_size(fh) > THUMB_MAX_VIDEO:
+                    raise ValueError("영상이 커서 썸네일을 만들지 않아요")
+            with vault.decrypt_fd_to_mem(fd, key, owner, asset) as m:
+                data = _video_thumb(m, cancel)
+                dur = None
+                if cancel is not None and cancel.cancelled():
+                    return None          # 끊긴 요청이면 길이 표시용 ffprobe 도 돌리지 않음
+                try:
+                    info = N._probe(m)
+                    d = (info.get("format") or {}).get("duration")
+                    if d is not None:
+                        dur = float(d)
+                except Exception:
                     dur = None
-                    try:
-                        info = N._probe(m)
-                        d = (info.get("format") or {}).get("duration")
-                        if d is not None:
-                            dur = float(d)
-                    except Exception:
-                        dur = None
-                    return data, dur
-            buf = io.BytesIO()
-            lfme.unseal_file_to(fd, buf, key, owner, asset)
-        finally:
-            os.close(fd)
-        try:
-            buf.seek(0)
-            Image.init()
-            im = Image.open(buf, formats=[x for x in N.PIL_FORMATS if x in Image.OPEN])
-            if im.width * im.height > N.MAX_PIXELS:
-                raise ValueError("사진이 너무 커요")
-            im.draft("RGB", (THUMB_PX * 2, THUMB_PX * 2))
-            from PIL import ImageOps
-            im = ImageOps.exif_transpose(im).convert("RGB")
-            im.thumbnail((THUMB_PX, THUMB_PX))
-            out = io.BytesIO()
-            im.save(out, "JPEG", quality=80)
-            return out.getvalue(), None
-        finally:
-            buf.seek(0); buf.truncate(0)
+                return data, dur
+        buf = io.BytesIO()
+        lfme.unseal_file_to(fd, buf, key, owner, asset)
+    finally:
+        os.close(fd)
+    try:
+        buf.seek(0)
+        Image.init()
+        im = Image.open(buf, formats=[x for x in N.PIL_FORMATS if x in Image.OPEN])
+        if im.width * im.height > N.MAX_PIXELS:
+            raise ValueError("사진이 너무 커요")
+        im.draft("RGB", (THUMB_PX * 2, THUMB_PX * 2))
+        from PIL import ImageOps
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((THUMB_PX, THUMB_PX))
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=80)
+        return out.getvalue(), None
+    finally:
+        buf.seek(0); buf.truncate(0)
 
 
 def _parse_range(h: str | None, size: int):
@@ -257,6 +348,39 @@ def _parse_range(h: str | None, size: int):
     return s, min(e, size - 1)
 
 
+def _client_gone(req, had_transport: bool) -> bool:
+    """브라우저가 연결을 끊었는지. 전송 계층이 닫히는 중이거나, 있던 전송 계층이 사라졌으면 True.
+    처음부터 전송 계층이 없는 요청 객체(시험용 가짜 등)는 끊긴 것으로 보지 않는다."""
+    if not hasattr(req, "transport"):
+        return False
+    tr = req.transport
+    if tr is None:
+        return had_transport
+    try:
+        return bool(tr.is_closing())
+    except Exception:
+        return False
+
+
+async def _await_thumb(req, work, cancel: _ThumbCancel):
+    """썸네일 스레드를 기다리되, 핸들러가 취소되거나 연결이 닫히면 스레드에 취소를 알린다(L1).
+    취소되면 원래 CancelledError 를 그대로 올린다."""
+    had_transport = getattr(req, "transport", None) is not None
+    try:
+        while True:
+            done, _ = await asyncio.wait({work}, timeout=0.2)
+            if work in done:
+                return work.result()
+            if _client_gone(req, had_transport):
+                cancel.cancel()
+    except asyncio.CancelledError:
+        cancel.cancel()
+        raise
+    finally:
+        # 취소된 뒤 스레드가 늦게 실패해도 'exception was never retrieved' 경고가 나지 않게
+        work.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+
 async def view_handler(req):
     if not origin_ok(req, False):
         return _err(403, "다른 출처 요청은 막혀 있어요")
@@ -265,8 +389,12 @@ async def view_handler(req):
     except (ValueError, TypeError) as e:
         return _err(400, str(e))
     if req.query.get("thumb") == "1":
+        cancel = _ThumbCancel()
+        work = asyncio.ensure_future(asyncio.to_thread(_thumb, kind, f, kid, owner, asset, cancel))
         try:
-            packed = await asyncio.to_thread(_thumb, kind, f, kid, owner, asset)
+            packed = await _await_thumb(req, work, cancel)
+            if packed is None or cancel.cancelled():
+                return _err(499, "요청이 끊겼어요")
             data, dur = packed if isinstance(packed, tuple) else (packed, None)
         except (ValueError, lfme.LFMEError, RuntimeError, OSError) as e:
             return _err(404 if isinstance(e, ValueError) else 422, str(e))

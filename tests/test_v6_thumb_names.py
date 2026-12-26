@@ -1,9 +1,10 @@
 """Load Video thumbnails and relaxed filenames."""
 from __future__ import annotations
-import io, os, subprocess, unicodedata, zipfile
+import asyncio, io, os, subprocess, sys, time, unicodedata, zipfile
 from urllib.parse import quote
 import pytest
-from conftest import FIX, PKG
+from conftest import FIX, PKG, LFME_TEST_PASSWORD
+from aiohttp.test_utils import TestClient, TestServer
 from test_v2_routes import H, run
 
 aiohttp = pytest.importorskip("aiohttp")
@@ -161,18 +162,33 @@ def test_thumb_av1_webm_and_duration_header(N, R, tmp_path):
 
 def test_thumb_retries_with_libdav1d_when_default_decoder_fails(N, R, tmp_path, monkeypatch):
     rel = _store_video(N, _make_av1(tmp_path), "av1 retry.webm")
-    real = subprocess.run
+    real = subprocess.Popen
     calls = []
+
+    class Failed:
+        returncode = 1
+
+        def communicate(self, timeout=None):
+            return b"", b"decoder failed"
+
+        def poll(self):
+            return 1
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 1
 
     def fake(cmd, *a, **k):
         if isinstance(cmd, list) and "image2pipe" in cmd:
             calls.append(list(cmd))
             if "libdav1d" not in cmd:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"decoder failed")
+                return Failed()
             assert cmd.index("libdav1d") < cmd.index("-i")
             assert k.get("pass_fds")
         return real(cmd, *a, **k)
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(subprocess, "Popen", fake)
     try:
         async def t(c):
             r = await c.get("/lfme/view", params={"type": "input", "file": rel, "thumb": "1"})
@@ -216,3 +232,55 @@ def test_js_syntax_and_thumbnail_behaviour_hooks():
     assert "new AbortController()" in JS and "signal: job.ac.signal" in JS
     assert "dropStaleThumbs();" in JS
     assert "encodeURIComponent(file)" in JS
+
+
+def _alive(pid: int) -> bool:
+    """프로세스가 아직 돌고 있는지(좀비는 끝난 것으로 봄)."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            state = fh.read().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+def test_thumb_cancel_kills_ffmpeg_and_stops_retries(N, R, monkeypatch):
+    """L1: 브라우저가 썸네일 요청을 끊으면 돌고 있는 ffmpeg 를 바로 끝내고, 실패 재시도(libdav1d 등)를 시작하지 않는다."""
+    real = subprocess.Popen
+    started = []
+
+    def slow(cmd, *a, **k):
+        if isinstance(cmd, list) and "image2pipe" in cmd:
+            proc = real([sys.executable, "-c", "import time; time.sleep(30)"], *a, **k)
+            started.append(proc)
+            return proc
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(subprocess, "Popen", slow)
+
+    async def main():
+        async with TestClient(TestServer(R.make_app())) as c:
+            await c.post("/lfme/login", json={"password": LFME_TEST_PASSWORD}, headers=H)
+            req = asyncio.ensure_future(c.get("/lfme/view", params={"type": "input", "file": "video.mp4.lfme", "thumb": "1"}))
+            for _ in range(200):
+                if started:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(started) == 1
+            pid = started[0].pid
+            t0 = time.monotonic()
+            req.cancel()                      # 브라우저가 AbortController 로 끊는 것과 같게 연결을 닫음
+            with pytest.raises(asyncio.CancelledError):
+                await req
+            for _ in range(100):
+                if not _alive(pid):
+                    break
+                await asyncio.sleep(0.02)
+            took = time.monotonic() - t0
+            assert not _alive(pid), "취소 뒤에도 ffmpeg 가 돌고 있음"
+            assert took < 2, took
+            await asyncio.sleep(1.5)
+            assert len(started) == 1, f"취소 뒤 재시도가 시작됨: {len(started)}"
+            assert R._THUMB_SEM.acquire(timeout=2) and R._THUMB_SEM.acquire(timeout=2)   # 자리 2개 모두 반납됨
+            R._THUMB_SEM.release()
+            R._THUMB_SEM.release()
+    asyncio.run(main())

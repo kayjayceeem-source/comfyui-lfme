@@ -128,6 +128,73 @@ async def list_handler(req):
 
 
 # ---------- view ----------
+def _thumb_cmd(exe: str, path: str, decoder: str | None = None, pick: bool = False) -> list[str]:
+    """영상 1프레임 → JPEG(stdout). decoder 는 -i 앞(입력 디코더 지정, AV1 은 libdav1d).
+    pick=True 면 thumbnail 필터로 앞쪽 몇십 프레임 중 대표 프레임(첫 프레임이 검은 영상·시작 pts 가 0 이 아닌 영상 대비)."""
+    pre = ["-c:v", decoder] if decoder else []
+    vf = ("thumbnail," if pick else "") + f"scale='min({THUMB_PX},iw)':-2"
+    return [exe, "-v", "error", "-nostdin", *pre, *N.FF_IN, "-i", path, "-map", "0:v:0",
+            "-frames:v", "1", "-vf", vf, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "pipe:1"]
+
+
+def _run_thumb(cmd: list[str], fd: int, deadline: float):
+    import subprocess
+    left = deadline - time.monotonic()
+    if left <= 1:
+        return None
+    try:
+        return subprocess.run(cmd, capture_output=True, pass_fds=(fd,), timeout=left, env=N._child_env())
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _frame_is_dark(jpg: bytes) -> bool:
+    """거의 새까만 프레임인지(대표 프레임을 다시 골라 볼지 판단). 판단 못 하면 False."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(jpg)).convert("L")
+        im.thumbnail((64, 64))
+        px = im.tobytes()
+        return bool(px) and sum(px) / len(px) < 12
+    except Exception:
+        return False
+
+
+def _video_thumb(m) -> bytes:
+    """메모리 평문 영상 → 썸네일 JPEG. 순서: 기본 디코더 첫 프레임 → (실패 시) libdav1d → (그래도 실패 시) /usr/bin/ffmpeg+libdav1d.
+    성공했지만 거의 검은 프레임이면 대표 프레임을 한 번 더 골라 덜 검은 쪽을 쓴다. 전체 60초 안에 끝낸다. 평문은 메모리(memfd)에만."""
+    deadline = time.monotonic() + 60
+    exe = N._ffmpeg()
+    tries = [(exe, None)]
+    last = None
+    for decoder_exe, decoder in tries:
+        r = _run_thumb(_thumb_cmd(decoder_exe, m.path, decoder), m.fd, deadline)
+        if r is not None and r.returncode == 0 and r.stdout:
+            break
+        last = r
+    else:
+        r = None
+    if r is None or r.returncode != 0 or not r.stdout:
+        # AV1(.webm 등)은 기본 디코더가 실패할 수 있어 libdav1d 로 다시. 쓰던 ffmpeg 에 없으면 시스템 ffmpeg 도 시도.
+        fallbacks = [(exe, "libdav1d")]
+        if os.path.realpath(exe) != "/usr/bin/ffmpeg" and os.access("/usr/bin/ffmpeg", os.X_OK):
+            fallbacks.append(("/usr/bin/ffmpeg", "libdav1d"))
+        for decoder_exe, decoder in fallbacks:
+            r = _run_thumb(_thumb_cmd(decoder_exe, m.path, decoder), m.fd, deadline)
+            if r is not None and r.returncode == 0 and r.stdout:
+                exe = decoder_exe
+                break
+        else:
+            why = N._err(last.stderr) if last is not None else "시간 초과"
+            raise RuntimeError(f"썸네일 실패: {why}")
+    data = r.stdout
+    if _frame_is_dark(data):
+        alt = _run_thumb(_thumb_cmd(exe, m.path, None, pick=True), m.fd, deadline)
+        if alt is not None and alt.returncode == 0 and alt.stdout and not _frame_is_dark(alt.stdout):
+            data = alt.stdout
+    return data
+
+
 def _thumb(kind, f, kid, owner, asset) -> bytes:
     from PIL import Image
     with _THUMB_SEM:
@@ -140,13 +207,7 @@ def _thumb(kind, f, kid, owner, asset) -> bytes:
                     if lfme.plain_size(fh) > THUMB_MAX_VIDEO:
                         raise ValueError("영상이 커서 썸네일을 만들지 않아요")
                 with vault.decrypt_fd_to_mem(fd, key, owner, asset) as m:
-                    import subprocess
-                    r = subprocess.run([N._ffmpeg(), "-v", "error", "-nostdin", *N.FF_IN, "-i", m.path, "-map", "0:v:0",
-                                        "-frames:v", "1", "-vf", f"scale='min({THUMB_PX},iw)':-2", "-f", "image2pipe",
-                                        "-c:v", "mjpeg", "-q:v", "5", "pipe:1"],
-                                       capture_output=True, pass_fds=(m.fd,), timeout=60, env=N._child_env())
-                    if r.returncode != 0 or not r.stdout:
-                        raise RuntimeError(f"썸네일 실패: {N._err(r.stderr)}")
+                    data = _video_thumb(m)
                     dur = None
                     try:
                         info = N._probe(m)
@@ -155,7 +216,7 @@ def _thumb(kind, f, kid, owner, asset) -> bytes:
                             dur = float(d)
                     except Exception:
                         dur = None
-                    return r.stdout, dur
+                    return data, dur
             buf = io.BytesIO()
             lfme.unseal_file_to(fd, buf, key, owner, asset)
         finally:

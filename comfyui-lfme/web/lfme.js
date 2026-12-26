@@ -156,33 +156,78 @@ function lockedLabel(msg) {
   return el("div", { style: { padding: "8px", textAlign: "center", fontSize: "13px", opacity: 0.85 } }, msg || "잠김");
 }
 
+const CODEC_MSG = "미리보기 코덱 미지원 — 다운로드/노드 실행은 가능";
+
+// <video> 가 못 여는 경우(코덱·컨테이너)와 잠김(401/403)을 가른다. 서버 썸네일(ffmpeg)을 대신 보여 주고,
+// 그것도 안 되면 잠김이 아닐 때는 코덱 안내만 보인다. 받기 링크는 그대로 둔다.
+async function videoFallback(m, it, bust) {
+  if (!m.isConnected) return;
+  let r = null;
+  try {
+    r = await fetch(viewURL(it.type, it.file, `&thumb=1&_=${bust}`), { cache: "no-store", credentials: "same-origin" });
+  } catch (e) { /* 네트워크 오류: 아래에서 코덱 안내 */ }
+  if (!m.isConnected) return;
+  if (r && (r.status === 401 || r.status === 403)) { m.replaceWith(lockedLabel("잠김")); return; }
+  const note = lockedLabel(CODEC_MSG);
+  if (r && r.ok) {
+    const u = URL.createObjectURL(await r.blob());
+    const img = el("img", { src: u, alt: "", style: { width: "100%", maxHeight: "260px", objectFit: "contain" } });
+    img.addEventListener("load", () => URL.revokeObjectURL(u), { once: true });
+    img.addEventListener("error", () => { URL.revokeObjectURL(u); img.replaceWith(note); }, { once: true });
+    m.replaceWith(img);
+    img.after(note);
+  } else {
+    m.replaceWith(note);
+  }
+}
+
 function showMedia(box, items) {
   box.replaceChildren();
   for (const it of items) {
-    const src = viewURL(it.type, it.file, `&_=${Date.now()}`);       // 잠금 뒤에 브라우저 메모리 캐시의 옛 그림이 남지 않게
-    const m = isVideo(it.file)
-      ? el("video", { src, controls: "", muted: "", preload: "metadata", style: { width: "100%", maxHeight: "260px" } })
+    const bust = Date.now();                                          // 잠금 뒤에 브라우저 메모리 캐시의 옛 그림이 남지 않게
+    const src = viewURL(it.type, it.file, `&_=${bust}`);
+    const video = isVideo(it.file);
+    // poster: 브라우저가 preload=metadata 로 첫 프레임을 못 그리는 영상(moov 가 뒤, HEVC·AV1·MKV)도 서버 썸네일을 바로 보여 줌
+    const m = video
+      ? el("video", { src, poster: viewURL(it.type, it.file, `&thumb=1&_=${bust}`), controls: "", muted: "", preload: "metadata",
+        style: { width: "100%", maxHeight: "260px" } })
       : el("img", { src, style: { width: "100%", maxHeight: "260px", objectFit: "contain" } });
-    m.addEventListener("error", () => { m.replaceWith(lockedLabel("잠김")); });
+    if (video) {
+      m.addEventListener("error", () => { videoFallback(m, it, bust); });
+      // 미디어 오류는 <video> 가 아니라 <source> 없이 내부에서 날 수도 있어, 오류 코드가 있으면 같이 본다
+      m.addEventListener("loadedmetadata", () => { if (m.error) videoFallback(m, it, bust); });
+    } else {
+      m.addEventListener("error", () => { m.replaceWith(lockedLabel("잠김")); });
+    }
     const dl = el("a", { href: viewURL(it.type, it.file, "&dl=1"), style: { fontSize: "12px", color: "var(--fg-color)" } }, "⬇ 평문으로 받기");
     box.append(m, dl);
   }
 }
 
 const THUMB_N = 2;
-const _thumbQ = [];
+const _thumbQ = [];          // 기다리는 작업 {img, ac, run}
+const _thumbRun = new Set(); // 지금 받는 중인 작업
 let _thumbN = 0;
 function pumpThumbs() {
   while (_thumbN < THUMB_N && _thumbQ.length) {
     const job = _thumbQ.shift();
+    if (!job.img.isConnected) continue;          // 갤러리가 다시 그려져 사라진 칸은 받지 않음
     _thumbN++;
-    Promise.resolve(job()).finally(() => { _thumbN--; pumpThumbs(); });
+    _thumbRun.add(job);
+    Promise.resolve(job.run()).catch(() => {}).finally(() => { _thumbRun.delete(job); _thumbN--; pumpThumbs(); });
   }
 }
+// 갤러리를 다시 그린 직후: 화면에서 사라진 칸의 대기 작업은 버리고, 받는 중인 요청은 끊는다(동시 2개 자리가 옛 요청에 막히지 않게).
+// 다른 갤러리 노드의 칸은 아직 화면에 붙어 있으므로 건드리지 않는다.
+function dropStaleThumbs() {
+  for (let i = _thumbQ.length - 1; i >= 0; i--) if (!_thumbQ[i].img.isConnected) _thumbQ.splice(i, 1);
+  for (const job of _thumbRun) if (!job.img.isConnected) job.ac.abort();
+}
 function fillThumb(img, type, file, badge) {
+  const job = { img, ac: new AbortController() };
   const run = async () => {
     try {
-      const r = await fetch(viewURL(type, file, "&thumb=1"), { cache: "no-store", credentials: "same-origin" });
+      const r = await fetch(viewURL(type, file, "&thumb=1"), { cache: "no-store", credentials: "same-origin", signal: job.ac.signal });
       if (r.status === 401 || r.status === 403) {
         img.replaceWith(lockedLabel("잠김"));
         return;
@@ -199,10 +244,12 @@ function fillThumb(img, type, file, badge) {
         badge.textContent = t;
       }
     } catch (e) {
+      if (job.ac.signal.aborted) return;
       img.replaceWith(el("div", { style: { width: "100%", aspectRatio: "1", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--comfy-input-bg)", fontSize: "18px" } }, isVideo(file) ? "🎞" : "🖼"));
     }
   };
-  _thumbQ.push(run);
+  job.run = run;
+  _thumbQ.push(job);
   pumpThumbs();
 }
 
@@ -257,6 +304,7 @@ function hookLoad(nodeType, kind, opts = {}) {
         }
         if (grid) {
           grid.replaceChildren();
+          dropStaleThumbs();
           const entries = (j[src] || []).filter((e) => vals.includes(e.file));
           for (const e of entries) {
             const badge = el("span", { style: { position: "absolute", right: "2px", bottom: "2px", fontSize: "10px", background: "rgba(0,0,0,0.6)", color: "#fff", padding: "0 3px", borderRadius: "2px" } });

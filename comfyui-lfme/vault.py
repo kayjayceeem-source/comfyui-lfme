@@ -560,6 +560,17 @@ def decrypt_fd_to_mem(fd: int, key, owner=lfme.DEFAULT_OWNER, asset=lfme.DEFAULT
 
 
 # ---------- 암호화 저장 ----------
+def _dup_name(name: str, i: int) -> str:
+    """같은 이름이 있을 때 i번째 후보: 첫 '.' 앞에 '_i' (예전과 같은 규칙).
+    이름이 255바이트 한도에 가까우면 앞부분을 UTF-8 글자 경계에서 줄여 디스크 이름이 255바이트를 넘지 않게 한다."""
+    stem, dot, ext = name.partition(".")
+    suffix = f"_{i}"
+    room = 255 - len((suffix + dot + ext).encode())
+    if len(stem.encode()) > room:
+        stem = stem.encode()[:max(room, 0)].decode("utf-8", "ignore") or "file"
+    return f"{stem}{suffix}{dot}{ext}"
+
+
 def write_encrypted(dfd: int, name: str, src, size: int, key, owner=lfme.DEFAULT_OWNER, asset=lfme.DEFAULT_ASSET) -> str:
     """dfd 폴더에 암호문을 임시(0600)→fsync→link(덮어쓰기 없음). 이름이 있으면 _1, _2 … → 최종 이름."""
     tmp = TMP_PREFIX + secrets.token_hex(8)
@@ -570,9 +581,8 @@ def write_encrypted(dfd: int, name: str, src, size: int, key, owner=lfme.DEFAULT
                 f.write(x)
             f.flush()
             os.fsync(f.fileno())
-        stem, dot, ext = name.partition(".")
         for i in range(10000):
-            final = name if i == 0 else f"{stem}_{i}{dot}{ext}"
+            final = name if i == 0 else _dup_name(name, i)
             try:
                 os.link(tmp, final, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
                 break

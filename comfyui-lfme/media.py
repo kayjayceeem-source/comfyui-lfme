@@ -83,7 +83,9 @@ _CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-
 # 눈에 안 보이는 글자: 형식 문자(ZWSP·ZWJ·BOM 등)·줄/문단 구분자 + 방향 바꾸기 글자. 저장 이름과 노드 저장 접두사가 같이 쓴다.
 _INVISIBLE_RE = re.compile("[\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]")
 _NAME_BAD = re.compile("[/\\\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]")   # W-I2: 눈에 안 보이는 형식 문자(ZWSP·ZWJ·BOM 등)·줄/문단 구분자도 '_' 
-NAME_MAX_BYTES = 200          # + ".lfme", 겹칠 때 "_N" 을 붙여도 파일 이름 255바이트 안
+NAME_MAX_BYTES = 250          # 디스크 이름 = 이 이름 + ".lfme"(5바이트) → 리눅스 한 칸 255바이트(NAME_MAX) 꽉 채움.
+                              # 같은 이름이 겹쳐 "_N" 을 붙일 때는 vault.write_encrypted 가 앞부분을 줄여 255바이트 안에 맞춤.
+                              # 임시 파일은 짧은 무작위 이름(.lfme-tmp-<hex>)이라 긴 이름 때문에 ENAMETOOLONG 이 나지 않음.
 
 
 def nfc(s: str) -> str:
@@ -97,8 +99,9 @@ def _cut_bytes(s: str, n: int) -> str:
 
 def clean_name(name) -> str:
     """업로드·저장 이름 정리: NFC, 경로의 마지막 칸만, 위험 글자는 '_', 앞의 점·공백 제거(숨김 파일 방지), 바이트 길이 상한.
-    한글·공백·이모지는 그대로 둔다."""
-    n = nfc(str(name or "")).replace("\\", "/").split("/")[-1]
+    한글·공백·이모지·특수문자(!@#$%^&()[]{}+=,;'~" 등)는 그대로 둔다. 너무 길면 확장자는 남기고 앞부분을 UTF-8 글자 경계에서 자른다."""
+    # 짝 없는 서로게이트(깨진 입력)는 UTF-8 로 쓸 수 없어 U+FFFD 로 바꿈. 보통 이름은 그대로.
+    n = nfc(str(name or "").encode("utf-8", "replace").decode("utf-8")).replace("\\", "/").split("/")[-1]
     n = _NAME_BAD.sub("_", n).strip().lstrip("._ ") or "file"
     if "." in n:
         stem, ext = n.rsplit(".", 1)

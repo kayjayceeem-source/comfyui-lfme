@@ -32,7 +32,7 @@ def test_safe_name_keeps_korean_and_blocks_paths(N):
     assert s("..\\..\\x.png") == "x.png"
     assert s(".hidden.png") == "hidden.png" and s("..") == "file"
     assert s("a\x00b.png") == "a_b.png" and s("a\u202eb.png") == "a_b.png"
-    assert len(s("가" * 300 + ".png").encode()) <= 200
+    assert len(s("가" * 300 + ".png").encode()) <= 250 and len((s("가" * 300 + ".png") + ".lfme").encode()) <= 255
 
 
 def test_split_rel_korean_ok_traversal_blocked(N):

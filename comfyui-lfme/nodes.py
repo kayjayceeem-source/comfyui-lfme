@@ -1121,9 +1121,10 @@ def encode_frames(images, fps, fmt: str, crf=19, audio=None) -> MemFile:
         t = threading.Thread(target=lambda: errbuf.append(p.stderr.read()), daemon=True)
         t.start()
         try:
-            for i in range(0, n, 8):
-                fr = (images[i:i + 8, :, :, :3].clamp(0, 1) * 255.0).round().to(torch.uint8).cpu().numpy()
-                p.stdin.write(np.ascontiguousarray(fr).tobytes())
+            for i in range(0, n, 32):
+                # 예전과 같은 반올림(clamp → ×255 → round). 중간 텐서를 제자리에서 고치고 tobytes() 복사 없이 넘겨 변환 시간을 줄임.
+                fr = images[i:i + 32, :, :, :3].clamp(0, 1).mul_(255.0).round_().to(torch.uint8).cpu().numpy()
+                p.stdin.write(memoryview(np.ascontiguousarray(fr)).cast("B"))
         except BrokenPipeError:
             pass
         finally:

@@ -19,12 +19,12 @@ _AAC = ["-c:a", "aac", "-b:a", "192k"]
 _FAST = ["-movflags", "+faststart"]
 VIDEO_OUT = {
     #  이름        확장자   muxer   영상 인코더 인자                                                                 pix_fmt     오디오          추가 인자   필터
-    "mp4":      {"ext": "mp4", "mux": "mp4", "v": ["-c:v", "libx264", "-preset", "medium", "-crf", "{crf}"], "pix": "yuv420p", "a": _AAC, "x": _FAST},
+    "mp4":      {"ext": "mp4", "mux": "mp4", "v": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "{crf}"], "pix": "yuv420p", "a": _AAC, "x": _FAST},
     "mp4-h265": {"ext": "mp4", "mux": "mp4", "v": ["-c:v", "libx265", "-preset", "medium", "-crf", "{crf}", "-tag:v", "hvc1",
                                                    "-x265-params", "log-level=error"], "pix": "yuv420p", "a": _AAC, "x": _FAST},
     "webm":     {"ext": "webm", "mux": "webm", "v": ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "{crf}", "-row-mt", "1",
                                                      "-deadline", "good", "-cpu-used", "4"], "pix": "yuv420p", "a": ["-c:a", "libopus", "-b:a", "128k"], "x": []},
-    "mov":      {"ext": "mov", "mux": "mov", "v": ["-c:v", "libx264", "-preset", "medium", "-crf", "{crf}"], "pix": "yuv420p", "a": _AAC, "x": _FAST},
+    "mov":      {"ext": "mov", "mux": "mov", "v": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "{crf}"], "pix": "yuv420p", "a": _AAC, "x": _FAST},
     "gif":      {"ext": "gif", "mux": "gif", "v": ["-c:v", "gif", "-loop", "0"], "pix": None, "a": None, "x": [],
                  "vf": "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3"},
     "webp":     {"ext": "webp", "mux": "webp", "v": ["-c:v", "libwebp_anim", "-quality", "{q}", "-loop", "0"], "pix": "yuv420p", "a": None, "x": []},
